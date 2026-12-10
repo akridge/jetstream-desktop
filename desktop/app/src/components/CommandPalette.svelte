@@ -9,6 +9,7 @@
   import Activity from '@lucide/svelte/icons/activity';
   import Cloud from '@lucide/svelte/icons/cloud';
   import LibraryBig from '@lucide/svelte/icons/library-big';
+  import ScanSearch from '@lucide/svelte/icons/scan-search';
   import Brush from '@lucide/svelte/icons/brush';
   import FolderSearch from '@lucide/svelte/icons/folder-search';
   import CloudCog from '@lucide/svelte/icons/cloud-cog';
@@ -29,6 +30,7 @@
   import CornerDownLeft from '@lucide/svelte/icons/corner-down-left';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import { app } from '../lib/state.svelte.js';
+  import { session } from '../lib/review.svelte.js';
   import { folderStatus } from '../lib/status.svelte.js';
   import { folderState } from '../lib/folders.svelte.js';
   import { isDesktop, pickFolder } from '../lib/platform.js';
@@ -53,6 +55,7 @@
       { section: 'Go to', label: 'Activity', icon: Activity, run: go('activity') },
       { section: 'Go to', label: 'Cloud storage', icon: Cloud, run: go('cloud') },
       { section: 'Go to', label: 'Catalogs', icon: LibraryBig, run: go('catalogs') },
+      { section: 'Go to', label: 'Dataset review', icon: ScanSearch, run: go('review') },
       { section: 'Go to', label: 'Cloud cleanup', icon: Brush, run: go('audit') },
       { section: 'Go to', label: 'Folder insights', icon: FolderSearch, run: go('insights') },
       { section: 'Go to', label: 'Bucket insights', icon: CloudCog, run: go('bucket-insights') },
@@ -69,6 +72,7 @@
         : []),
       ...(isDesktop ? [{ section: 'Actions', label: 'Speed check…', icon: Gauge, run: () => (app.speedCheck = {}) }] : []),
       { section: 'Actions', label: 'Make a catalog…', icon: LibraryBig, run: go('catalogs') },
+      { section: 'Actions', label: 'Review a dataset (images with labels)…', icon: ScanSearch, run: () => { app.view = 'review'; session.sources = { spec: null, id: null }; } },
       ...(app.desktop ? [{ section: 'Actions', label: `What's new in ${app.desktop.version}`, icon: Sparkles, run: () => (app.whatsNew = app.desktop.version) }] : []),
       { section: 'Actions', label: `Switch to ${dark ? 'light' : 'dark'} theme`, icon: SunMoon, run: () => app.savePrefs({ theme: dark ? 'light' : 'dark' }) },
     ];

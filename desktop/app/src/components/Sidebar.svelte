@@ -20,11 +20,13 @@
   import Eraser from '@lucide/svelte/icons/eraser';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Unlink from '@lucide/svelte/icons/unlink';
-  import { tick } from 'svelte';
+  import ScanSearch from '@lucide/svelte/icons/scan-search';
+  import { onMount, tick } from 'svelte';
   import ContextMenu from './ContextMenu.svelte';
   import { app } from '../lib/state.svelte.js';
   import { mappingSummary, mounts } from '../lib/mounts.svelte.js';
   import { openUrl } from '../lib/platform.js';
+  import { session } from '../lib/review.svelte.js';
 
   const groups = [
     {
@@ -38,8 +40,14 @@
       title: 'Cloud',
       items: [
         { id: 'cloud', label: 'Cloud storage', icon: Cloud },
-        { id: 'catalogs', label: 'Catalogs', icon: LibraryBig },
         { id: 'audit', label: 'Cloud cleanup', icon: Brush },
+      ],
+    },
+    {
+      title: 'Datasets',
+      items: [
+        { id: 'catalogs', label: 'Catalogs', icon: LibraryBig },
+        { id: 'review', label: 'Dataset review', icon: ScanSearch },
       ],
     },
     {
@@ -67,6 +75,15 @@
   );
 
   let menu = $state(null);
+
+  // Recent dataset reviews, under Dataset review.
+  onMount(() => session.refreshList());
+  let recentReviews = $derived(session.list.slice(0, 3));
+
+  function openReview(r) {
+    app.view = 'review';
+    if (session.id !== r.id && !session.opening) session.open({ id: r.id });
+  }
 
   async function manageMappings() {
     app.view = 'settings';
@@ -129,6 +146,14 @@
               <span class="badge danger" title="Failed jobs">{app.failedCount}</span>
             {/if}
           </button>
+          {#if item.id === 'review'}
+            {#each recentReviews as r (r.id)}
+              <button class="nav-item starred review" class:current={session.id === r.id} title="{r.name}: {r.sources}" onclick={() => openReview(r)}>
+                <ScanSearch size={13} />
+                <span class="truncate">{r.name}</span>
+              </button>
+            {/each}
+          {/if}
           {#if item.id === 'cloud'}
             {#each app.prefs.starred || [] as place (`${place.bucket}/${place.prefix}`)}
               <button class="nav-item starred" title="gs://{place.bucket}/{place.prefix}" onclick={() => app.openCloud(place.bucket, place.prefix)}>
@@ -235,6 +260,13 @@
   }
   .nav-item.starred :global(svg) {
     color: #f2c14e;
+  }
+  .nav-item.starred.current {
+    opacity: 1;
+    font-weight: 600;
+  }
+  .nav-item.starred.review :global(svg) {
+    color: inherit;
   }
   .palette {
     display: flex;

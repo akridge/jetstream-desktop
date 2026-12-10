@@ -49,6 +49,7 @@ nav:
       - File details: guides/file-details.md
       - Cloud storage: guides/cloud-storage.md
       - Catalogs: guides/catalogs.md
+      - Dataset review: guides/dataset-review.md
   - Help:
       - Troubleshooting: troubleshooting.md
       - For IT and admins: admins.md

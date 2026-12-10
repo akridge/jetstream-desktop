@@ -7,7 +7,7 @@
     "dev:ui": "vite",
     "build:ui": "vite build",
     "preview:ui": "vite preview",
-    "test:ui": "node --test app/src/lib/preview.test.mjs app/src/lib/notify.test.mjs app/src/lib/extras.test.mjs app/src/lib/mountpaths.test.mjs app/src/lib/flightdeck.test.mjs",
+    "test:ui": "node --test app/src/lib/preview.test.mjs app/src/lib/notify.test.mjs app/src/lib/extras.test.mjs app/src/lib/mountpaths.test.mjs app/src/lib/flightdeck.test.mjs app/src/lib/review.test.mjs",
     "sidecar": "python scripts/build_sidecar.py",
     "engine": "python scripts/build_engine.py",
     "icons": "tauri icon ../jetstream/static/icon.png",
@@ -27,6 +27,7 @@
     "@tauri-apps/api": "2.12.4",
     "@tauri-apps/plugin-dialog": "2.8.3",
     "@tauri-apps/plugin-notification": "2.7.0",
-    "@tauri-apps/plugin-opener": "2.7.2"
+    "@tauri-apps/plugin-opener": "2.7.2",
+    "leaflet": "1.9.4"
   }
 }

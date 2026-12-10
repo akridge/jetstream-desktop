@@ -103,6 +103,11 @@
         <AuditView />
       {:else if app.view === 'catalogs'}
         <CatalogView />
+      {:else if app.view === 'review'}
+        <!-- Dataset review loads when first opened (an add-on most people don't use). -->
+        {#await import('./views/ReviewView.svelte') then { default: ReviewView }}
+          <ReviewView />
+        {/await}
       {:else if app.view === 'insights'}
         <InsightsView />
       {:else if app.view === 'bucket-insights'}

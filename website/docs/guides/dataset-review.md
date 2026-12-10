@@ -1,0 +1,82 @@
+# Dataset review
+
+Look through the images in a bucket with their labels, and a model's predictions, drawn on top. Find problems, correct boxes and outlines, compare the model with the ground truth, and save the corrected labels as a new version. Open **Dataset review** in the sidebar (under **Datasets**), right-click a folder in Cloud storage → **Review as a dataset…**, or build a catalog and choose **Review with labels…**.
+
+## What it reads
+
+- **Images:** every picture and video under a bucket folder, a catalog (OASIS JSON, on your computer or in a bucket), a listing built in Catalogs, or only the images the label files name.
+- **Labels and predictions:** COCO, kwcoco (including videos and their frames), COCO results, and YOLO (boxes, outlines, rotated boxes and keypoints, with `data.yaml` or `classes.txt`). Each file is either **Ground truth** or **Predictions**; add as many as you like. Files can be on your computer or in a bucket. **Find label files here** looks in the images' folder for you.
+- **Sites (optional):** a CSV or JSON table of sites with latitude and longitude. Images are matched to sites by their catalog group, a folder in their path, part of the file name, a pattern, or a site field in the labels.
+
+Images and labels are matched by name: the full path first, then the end of the path, then the file name, then the name without its extension. Overview › **How the files matched** shows how each label file matched, and which records matched nothing or more than one file. If the label files use paths from another computer (`/data/coco/images/…`), set **Remove from the start of label paths** under **Matching names**.
+
+Opening the same images and label files again continues the same review, with its changes.
+
+## Overview
+
+Counts, review progress, each label set's statistics (labels per image, object size, shape, confidence and where in the picture objects are), the classes and how many labels each set has of them, groups (sites or folders), storage classes and tags. Click a class, group or tag to browse those images.
+
+- **Rename** or **merge** classes, or **add** one.
+- **Read sizes:** YOLO labels are fractions of the picture, so drawing them needs each image's size. JetStream reads only the first few kilobytes of each file (and its EXIF orientation, so sideways phone pictures are shown upright).
+- **Report…** saves a one-page HTML report: the overview, problems found, the latest model evaluation and the versions saved.
+
+## Browse
+
+A grid of the images with their labels drawn on them: ground truth solid, predictions dashed, one color per class. Filter by text, labels (with labels, labelled empty, not in the labels, with predictions, where labels and model disagree), review state, class, group and tag, and sort by path, number of labels, model mistakes, confidence or size. Hide a label set, hide predictions below a confidence, or turn off **Labels on pictures**.
+
+Select images (click the corner, or Ctrl/Shift-click) to mark them reviewed, flag or exclude them, or tag them all at once. **Select all** selects every image the filters match.
+
+## The image viewer
+
+Click an image to open it full size. Labels can be changed right there:
+
+| Key | |
+| --- | --- |
+| ← → | Previous and next image (in the Browse order) |
+| V | Select: click a label, drag it to move it, drag its handles to resize it |
+| B | Draw a box |
+| P | Draw an outline: click the points; double-click or Enter to finish |
+| H | Pan (or drag the background); the mouse wheel zooms |
+| 1–9 | Choose a class (and set the selected label to it) |
+| Delete | Delete the selected label |
+| A | Accept the selected prediction into the ground truth |
+| R | Reviewed, and go to the next image (Shift+R stays) |
+| F / X | Flag / exclude (excluded images are left out of versions) |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
+| 0, +, − | Fit, zoom in, zoom out |
+| L | Show or hide confidence on the labels |
+
+Outlines: drag a point to move it, double-click an edge to add one, Alt-click a point to remove it, drag inside to move the whole outline. A mask (RLE) can't be edited point by point; draw an outline to replace it.
+
+The panel shows the image's labels, problems found on it, its size (as the label file says and as stored), file, group, site and location, tags and a note. **Show label record** shows the image's entry in each label file.
+
+Pictures are streamed full size (up to 64 MB); larger files and TIFFs use a 1,024-pixel preview. Files in Nearline, Coldline or Archive storage wait for **Open anyway**, because reading them is charged.
+
+### Videos
+
+kwcoco videos and files named `<video>_<frame>.jpg` are grouped by video, with their labelled frames listed under the picture. Turn on **Settings › Dataset review › Play videos with their labelled frames** to stream the video itself; labels then follow the playing frame (Space plays and pauses, `,` and `.` step a frame). On Linux, video playback needs the GStreamer plugins (`gstreamer1.0-plugins-good`, `-bad` and `gstreamer1.0-libav`). Without it, each frame's labels are shown on a blank picture.
+
+## Issues
+
+Problems found, most serious first: label records with no image, files the catalog lists that are gone, records matching several images, unknown classes, empty boxes, boxes outside the picture, YOLO values outside 0–1, sizes that disagree with the image, labels drawn on unrotated photos, objects labelled twice, tiny boxes, identical files labelled differently, images with no labels, cold storage, rare classes, and classes only in the labels or only in the predictions. Click one to browse the images it touches.
+
+## Map
+
+Sites from the site table, sized by how many images they have and filled in as they're reviewed, and images that carry their own location. Click a site for its details and **Browse these images**; click an image point to open it. Map tiles (OpenStreetMap, Esri satellite or Esri ocean) load from the internet.
+
+## Evaluate
+
+Compare a predictions set with a ground-truth set, the COCO way: **mAP@0.5** and **mAP@0.5:0.95**, and precision, recall and F1 at a confidence threshold, for each class with its precision–recall curve. The **confusion matrix** shows which classes the model mixes up, and what it misses or invents ("background"); click a cell to see those images. Browse can then sort by the most false alarms or misses.
+
+## Versions
+
+Every change is saved as you make it, in the review's own folder on your computer; the original files are never changed. **Save version** writes a label set with your changes as a new file (`labels.v1.json`, `labels.v2.json`, …) in COCO, kwcoco, COCO results or YOLO, leaving out excluded images if you like. Fields and records JetStream doesn't use are kept as they were.
+
+Each version can be:
+
+- **Saved** anywhere on this computer (a YOLO version is a folder of `.txt` files with `data.yaml`).
+- **Uploaded** to a bucket, beside the original label file by default. Uploads never replace a file: if the name is taken, the upload stops.
+
+**Changes** lists every edit (undone ones crossed out). **Export** saves the changes as CSV, a CSV of the images (review state, tags, note, problems and label counts), or an OASIS catalog of the images; the last two follow the filters set in Browse.
+
+One person reviews a dataset at a time: a review lives on the computer it was made on. To hand it on, save a version and share that.

@@ -14,6 +14,7 @@
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import Images from '@lucide/svelte/icons/images';
+  import ScanSearch from '@lucide/svelte/icons/scan-search';
   import ThumbTile from '../components/ThumbTile.svelte';
   import CatalogGallery from '../components/CatalogGallery.svelte';
   import DatasetInfoCard from '../components/DatasetInfoCard.svelte';
@@ -83,7 +84,11 @@
     kindList = await catalogKinds().catch(() => []);
     loadSaved();
   });
-  onDestroy(() => catalogDiscard(opId));
+  // A listing handed to Dataset review is discarded there, once it's been used.
+  let handedOff = '';
+  onDestroy(() => {
+    if (handedOff !== opId) catalogDiscard(opId);
+  });
 
   function manualOverrides() {
     // "Group: pattern, pattern" per line, in order.
@@ -183,6 +188,13 @@
 
   function stop() {
     cancelCloudOp(opId);
+  }
+
+  /** Open Dataset review on this listing (labels are chosen next). */
+  function reviewListing() {
+    handedOff = opId;
+    app.reviewPrefill = { spec: { name: '', images: { kind: 'listing', request: { ...request(), gcs_prefix: summary.gcs_prefix } }, sets: [] }, catalogOp: opId };
+    app.view = 'review';
   }
 
   // Regroup when the grouping changes (debounced); no listing.
@@ -515,6 +527,7 @@
           <button class="btn primary" disabled={regrouping || !summary.total_items} onclick={() => exportAs('oasis')}><FileJson size={15} /> Save OASIS JSON</button>
           <button class="btn" disabled={regrouping || !summary.total_items} onclick={() => exportAs('detailed-csv')}><Sheet size={15} /> Detailed CSV</button>
           <button class="btn" disabled={regrouping || !summary.total_items} onclick={() => exportAs('detailed-json')}><FileJson size={15} /> Detailed JSON</button>
+          <button class="btn" disabled={regrouping || !summary.total_items} onclick={reviewListing} title="Look through these images with their labels or a model's predictions"><ScanSearch size={15} /> Review with labels…</button>
         </div>
         <p class="muted small">
           <strong>OASIS JSON</strong>: the catalog's <span class="mono">gs://</span> paths, exactly as the classic catalog tool writes them.

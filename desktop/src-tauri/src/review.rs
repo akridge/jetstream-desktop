@@ -470,7 +470,7 @@ pub async fn review_save_version(reviews: tauri::State<'_, Reviews>, id: String,
         let written = export::write_version(&r.review, &request, &r.store.versions_dir(), n).map_err(err)?;
         if written.no_size > 0 && written.images == 0 {
             let _ = std::fs::remove_dir_all(&written.path);
-            return Err("No image's size is known, so pixel labels can't be written as YOLO. Read image sizes first (Overview › Read image headers).".to_string());
+            return Err("No image's size is known, so pixel labels can't be written as YOLO. Read their sizes first (Overview › Read sizes).".to_string());
         }
         let row = store::VersionRow {
             id: 0,

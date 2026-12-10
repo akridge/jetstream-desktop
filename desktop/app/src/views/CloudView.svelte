@@ -37,6 +37,7 @@
   import FileCheck from '@lucide/svelte/icons/file-check';
   import LayoutGrid from '@lucide/svelte/icons/layout-grid';
   import LibraryBig from '@lucide/svelte/icons/library-big';
+  import ScanSearch from '@lucide/svelte/icons/scan-search';
   import Star from '@lucide/svelte/icons/star';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
   import { mounts } from '../lib/mounts.svelte.js';
@@ -329,7 +330,7 @@
       ...(one?.is_folder ? [{ label: 'Sync to… (gcloud rsync)', icon: FolderSync, run: () => (syncDialog = itemFor(one)) }] : []),
       ...(one?.is_folder ? [{ label: 'Total size', icon: Sigma, run: () => computeTotals(one.path) }] : []),
       ...(one?.is_folder ? [{ label: 'Analyze this folder', icon: CloudCog, run: () => app.analyzeBucket(bucket, one.path) }] : []),
-      ...(one?.is_folder ? [fixDetailsItem(one.path), catalogItem(one.path)] : []),
+      ...(one?.is_folder ? [fixDetailsItem(one.path), catalogItem(one.path), reviewItem(one.path)] : []),
       ...(one?.is_folder && mounts.supported ? [mapItem(one.path)] : []),
       'separator',
       {
@@ -355,6 +356,7 @@
       { label: 'Analyze this folder', icon: CloudCog, run: () => app.analyzeBucket(bucket, prefix) },
       fixDetailsItem(prefix),
       catalogItem(prefix),
+      reviewItem(prefix),
       ...(keepsDeleted ? [{ label: 'Recently deleted', icon: History, run: loadTrash }] : []),
     ];
   }
@@ -367,6 +369,18 @@
       run: () => {
         app.catalogPrefill = gsPath(path);
         app.view = 'catalogs';
+      },
+    };
+  }
+
+  /** Open Dataset review with this folder's images (labels are chosen next). */
+  function reviewItem(path) {
+    return {
+      label: 'Review as a dataset…',
+      icon: ScanSearch,
+      run: () => {
+        app.reviewPrefill = { spec: { name: '', images: { kind: 'prefix', gcs_prefix: gsPath(path) }, sets: [] } };
+        app.view = 'review';
       },
     };
   }

@@ -13,6 +13,9 @@
   import { mounts } from '../lib/mounts.svelte.js';
   import { clearThumbnailCache, ensureNotificationPermission, isDesktop, openClassic, openUrl, revealPath, setThumbnailCacheLimit, thumbnailCacheInfo } from '../lib/platform.js';
   import { bytes, count } from '../lib/format.js';
+  import { MAP_TILES } from '../lib/review.js';
+
+  const linux = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
 
   const LIMITS = [[0, 'No limit'], [5, '5 Mbit/s'], [20, '20 Mbit/s'], [50, '50 Mbit/s'], [100, '100 Mbit/s']];
   let custom = $state('');
@@ -304,6 +307,44 @@
             Bigger images show a "click to preview" button instead of downloading by themselves. Camera JPEGs usually need only their first 128 KB,
             whatever their size. Nearline, Coldline and Archive images always wait for a click, because retrieving them is charged.
           </small>
+        </div>
+      </div>
+    {/if}
+
+    {#if isDesktop}
+      <div class="card panel" id="dataset-review">
+        <h2>Dataset review</h2>
+        <div class="limit">
+          <span class="label">Pictures</span>
+          <label class="toggle">
+            <input type="checkbox" checked={app.prefs.review_full_res !== false} onchange={(e) => app.savePrefs({ review_full_res: e.currentTarget.checked })} />
+            <span>
+              <strong>Open pictures full size in the viewer</strong>
+              <small>Streams the whole file (up to 64 MB) so you can zoom in to the pixel. Off: the viewer uses a 1024-pixel preview. Nearline, Coldline and Archive files always wait for a click.</small>
+            </span>
+          </label>
+        </div>
+        <div class="limit">
+          <span class="label">Videos (add-on)</span>
+          <label class="toggle">
+            <input type="checkbox" checked={!!app.prefs.review_video} onchange={(e) => app.savePrefs({ review_video: e.currentTarget.checked })} />
+            <span>
+              <strong>Play videos with their labelled frames</strong>
+              <small>
+                Videos stream from the bucket and labels follow the playing frame. Off: a video's labels are shown frame by frame on a blank picture.
+                {#if linux}On Linux this needs the GStreamer video plugins (for example <span class="mono">gstreamer1.0-plugins-good</span>, <span class="mono">-bad</span> and <span class="mono">gstreamer1.0-libav</span>).{/if}
+              </small>
+            </span>
+          </label>
+        </div>
+        <div class="limit">
+          <span class="label">Map</span>
+          <div class="chips" role="radiogroup" aria-label="Map">
+            {#each Object.entries(MAP_TILES) as [key, t] (key)}
+              <button class="chip" role="radio" aria-checked={(app.prefs.review_map_tiles || 'osm') === key} class:on={(app.prefs.review_map_tiles || 'osm') === key} onclick={() => app.savePrefs({ review_map_tiles: key })}>{t.name}</button>
+            {/each}
+          </div>
+          <small class="muted">The Map tab loads map tiles from the internet. Reviews (changes and versions) are kept on this computer, in JetStream's data folder.</small>
         </div>
       </div>
     {/if}

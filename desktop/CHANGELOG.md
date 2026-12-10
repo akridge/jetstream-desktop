@@ -4,6 +4,18 @@ The desktop app has its own version, separate from the `jetstream` Python packag
 Each release's notes come from its section here (`## 0.2.0`, ...). Notes written ahead for
 the next version are kept by the release bump; otherwise it adds them from commit subjects.
 
+## 0.2.13
+
+### Dataset review (new)
+- **A new Datasets section** in the sidebar holds Catalogs (moved from Cloud) and **Dataset review**: look through the images in a bucket folder, catalog or Catalogs listing with their labels and a model's predictions drawn on top. Reads COCO, kwcoco (with videos), COCO results and YOLO (boxes, outlines, rotated boxes, keypoints), from your computer or a bucket, and matches images by path or file name. Right-click a folder in Cloud storage → **Review as a dataset…**, or **Review with labels…** in Catalogs.
+- **Overview:** label statistics, classes per set (rename, merge, add), groups, storage, how the files matched, and an HTML report.
+- **Browse and correct:** filter and sort the grid, then fix labels in the viewer: move and resize boxes, edit outline points, draw new boxes and outlines, change classes, accept predictions, and mark images reviewed, flagged or excluded, with undo and keyboard shortcuts.
+- **Issues:** missing and unmatched images, empty or out-of-picture boxes, duplicates, size mismatches, sideways photos, rare classes and more, each one click from the images.
+- **Map:** sites from a site table and images with a location, on an online map.
+- **Evaluate:** mAP, precision, recall and F1 per class, precision–recall curves and a clickable confusion matrix.
+- **Versions:** changes are kept on this computer as you work; save a corrected label set as a new version (COCO, kwcoco, COCO results or YOLO), save it anywhere, or upload it beside the original without replacing anything.
+- **Videos (add-on):** turn on video playback in Settings › Dataset review to play videos with their labelled frames (on Linux this needs the GStreamer plugins).
+
 ## 0.2.12
 
 ### macOS

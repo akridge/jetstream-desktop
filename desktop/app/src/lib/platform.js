@@ -1,7 +1,7 @@
 // Desktop (Tauri) integrations, with browser fallbacks so the UI also runs in a normal
 // browser during development (`npm run dev:ui`, then open http://localhost:5173/?api=http://127.0.0.1:8000).
 
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow, ProgressBarStatus } from '@tauri-apps/api/window';
@@ -506,4 +506,72 @@ export async function mountRemove(id, force = false) {
 export async function onMountEvent(callback) {
   if (!isDesktop) return () => {};
   return listen('mount-event', (event) => callback(event.payload));
+}
+
+// ----- Dataset review (Rust core) -----------------------------------------------------------
+
+/** What a label file is: { format, detail }. */
+export async function reviewSniff(path) {
+  if (!isDesktop) throw desktopOnly();
+  return invoke('review_sniff', { path });
+}
+
+/** Label files, catalogs and site tables in a bucket folder: [{ path, format, detail, role, size }]. */
+export async function reviewDiscover(bucket, prefix) {
+  if (!isDesktop) throw desktopOnly();
+  return invoke('review_discover', { bucket, prefix });
+}
+
+/** Open a review (new sources with `spec`, or a saved one by `id`); onProgress({ stage, done, total }). */
+export function reviewOpen(opId, { spec = null, id = null, catalogOp = null } = {}, onProgress) {
+  if (!isDesktop) return Promise.reject(desktopOnly());
+  return withOpProgress(opId, onProgress, () => invoke('review_open', { opId, spec, id, catalogOp }));
+}
+
+export async function reviewList() {
+  if (!isDesktop) return [];
+  return invoke('review_list');
+}
+
+/** Call a review command: review(cmd, args) -> invoke(`review_${cmd}`, args). */
+export function review(cmd, args = {}) {
+  if (!isDesktop) return Promise.reject(desktopOnly());
+  return invoke(`review_${cmd}`, args);
+}
+
+/** A review command that reports progress (probe, upload_version). */
+export function reviewTracked(cmd, opId, args, onProgress) {
+  if (!isDesktop) return Promise.reject(desktopOnly());
+  return withOpProgress(opId, onProgress, () => invoke(`review_${cmd}`, { opId, ...args }));
+}
+
+/** Pick label files or a YOLO folder on this computer. */
+export async function pickLabelFiles({ folder = false, multiple = true } = {}) {
+  if (!isDesktop) return null;
+  const picked = await openDialog(
+    folder
+      ? { directory: true, multiple: false, title: 'Choose a YOLO labels folder' }
+      : { directory: false, multiple, title: 'Choose label files', filters: [{ name: 'Labels, catalogs and site tables', extensions: ['json', 'csv', 'tsv', 'txt', 'yaml', 'yml', 'geojson'] }] },
+  );
+  if (!picked) return [];
+  return Array.isArray(picked) ? picked : [picked];
+}
+
+/** Ask where to save; resolves to the path or null. */
+export async function pickSavePath(defaultPath, filters, title) {
+  if (!isDesktop) return null;
+  return saveDialog({ defaultPath, filters, title });
+}
+
+/** Pick a folder to copy a YOLO version into. */
+export async function pickFolderFor(title) {
+  if (!isDesktop) return null;
+  return openDialog({ directory: true, multiple: false, title });
+}
+
+/** The base of jsmedia URLs on this system ("jsmedia://localhost/", or http://jsmedia.localhost/ on Windows). */
+export function mediaBase() {
+  if (!isDesktop) return null;
+  // convertFileSrc knows how this system's webview names custom schemes.
+  return convertFileSrc('', 'jsmedia');
 }

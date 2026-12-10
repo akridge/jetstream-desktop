@@ -613,3 +613,18 @@ Each phase ends with:
    later?
 6. **Naming:** "Dataset review" in the Cloud group, or a new **Datasets** group with
    *Catalogs* moved into it?
+
+### Decided
+
+1. Corrections are kept locally (`reviews/<id>/review.db` in JetStream's data folder) and saved
+   as numbered versions in `reviews/<id>/versions/`. Each version can be saved anywhere on the
+   computer or uploaded to gs:// (beside the original by default) with no-clobber.
+2. Online Leaflet tiles: OpenStreetMap, Esri World Imagery and Esri Ocean (Settings › Dataset
+   review). Leaflet loads only when the Map tab opens.
+3. One reviewer per dataset. The same images and label files reopen the same review
+   (matched by a fingerprint of the sources).
+4. Box and outline editing (move, resize, points, draw) is in v1; keypoints are shown only.
+5. Video playback is an opt-in add-on (Settings › Dataset review), needing GStreamer on Linux.
+   Without it, a video's labelled frames are shown on a blank picture.
+6. A new **Datasets** group holds Catalogs (moved from Cloud) and Dataset review. The review
+   view is loaded on first use, so it adds nothing to start-up for people who don't use it.

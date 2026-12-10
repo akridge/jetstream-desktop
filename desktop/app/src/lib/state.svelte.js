@@ -127,6 +127,8 @@ class AppState {
   fixDetails = $state(null);
   /** gs:// folder to start the Catalogs view with (from Cloud storage). */
   catalogPrefill = $state(null);
+  /** A starting point for a new dataset review (from Cloud storage or Catalogs): { spec, catalogOp? } or null. */
+  reviewPrefill = $state(null);
   /** The speed check dialog: { destination?, localPath? } or null. */
   speedCheck = $state(null);
   /** The "Add several folders" dialog: { parent?, paths? } or null. */
