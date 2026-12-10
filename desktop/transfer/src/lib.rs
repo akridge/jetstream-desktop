@@ -24,6 +24,7 @@ pub mod mount;
 pub mod onedrive;
 pub mod preview;
 pub mod receipt;
+pub mod review;
 pub mod scan;
 pub mod speedcheck;
 pub mod sync;

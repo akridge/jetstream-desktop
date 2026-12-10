@@ -1,0 +1,97 @@
+//! What a file is, from its name and first bytes (64 KB is plenty).
+
+use serde::Serialize;
+
+use super::Format;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Sniffed {
+    pub format: Format,
+    /// A few words for the Sources sheet ("COCO, 3 categories seen").
+    pub detail: String,
+}
+
+fn has(text: &str, key: &str) -> bool {
+    text.contains(&format!("\"{key}\""))
+}
+
+pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
+    let lower = name.to_ascii_lowercase();
+    let text = String::from_utf8_lossy(head);
+    let text = text.trim_start_matches('\u{feff}');
+    let first = text.trim_start().chars().next();
+    let out = |format: Format, detail: &str| Sniffed { format, detail: detail.to_string() };
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        return if text.contains("names") { out(Format::Yolo, "YOLO dataset file (data.yaml)") } else { out(Format::Unknown, "YAML without class names") };
+    }
+    if lower.ends_with('/') {
+        return out(Format::Yolo, "Folder of YOLO label files");
+    }
+    if lower.ends_with(".txt") {
+        return out(Format::Yolo, "YOLO label file");
+    }
+    if lower.ends_with(".zip") || lower.ends_with(".gz") {
+        return out(Format::Unknown, "Compressed files aren't read yet: unzip it first");
+    }
+    if lower.ends_with(".csv") || lower.ends_with(".tsv") {
+        let header = text.lines().next().unwrap_or("").to_ascii_lowercase();
+        let lat = ["lat", "latitude", "decimallatitude"].iter().any(|k| header.split([',', '\t', ';']).any(|h| h.trim().trim_matches('"') == *k));
+        return if lat { out(Format::Sites, "Site table with latitude and longitude") } else { out(Format::Unknown, "Table without a latitude column") };
+    }
+    match first {
+        Some('[') => {
+            if has(text, "image_id") {
+                out(Format::CocoResults, "COCO results (a model's predictions)")
+            } else if text.to_ascii_lowercase().contains("\"lat") {
+                out(Format::Sites, "Site list")
+            } else {
+                out(Format::Unknown, "A JSON list that isn't predictions or sites")
+            }
+        }
+        Some('{') => {
+            if has(text, "FeatureCollection") || text.contains("\"type\": \"FeatureCollection\"") || text.contains("\"type\":\"FeatureCollection\"") {
+                out(Format::Sites, "GeoJSON sites")
+            } else if has(text, "images") && (has(text, "file_name") || has(text, "annotations") || has(text, "categories")) || (has(text, "annotations") && has(text, "categories")) {
+                if lower.contains(".kwcoco") || has(text, "videos") || has(text, "video_id") || has(text, "tracks") || has(text, "keypoint_categories") {
+                    out(Format::Kwcoco, "kwcoco labels")
+                } else {
+                    out(Format::Coco, "COCO labels")
+                }
+            } else if has(text, "instances") || has(text, "instances_grouped") || has(text, "flat_instances") {
+                out(Format::Oasis, "Image catalog (OASIS JSON)")
+            } else if has(text, "sites") {
+                out(Format::Sites, "Site list")
+            } else {
+                out(Format::Unknown, "JSON that isn't labels, a catalog or sites")
+            }
+        }
+        _ => {
+            // Plain YOLO lines: numbers only.
+            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            if !line.is_empty() && line.split_whitespace().all(|t| t.parse::<f64>().is_ok()) {
+                out(Format::Yolo, "YOLO label file")
+            } else {
+                out(Format::Unknown, "Not a label file JetStream reads")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_formats_apart() {
+        assert_eq!(sniff("a.json", br#"{"info":{}, "images":[{"id":1,"file_name":"a.jpg"}]"#).format, Format::Coco);
+        assert_eq!(sniff("a.kwcoco.json", br#"{"images":[{"id":1,"file_name":"a.jpg"}]"#).format, Format::Kwcoco);
+        assert_eq!(sniff("v.json", br#"{"videos":[{"id":1}],"images":[{"id":1,"file_name":"a.jpg","video_id":1}]"#).format, Format::Kwcoco);
+        assert_eq!(sniff("preds.json", br#"[{"image_id": 1, "category_id": 2, "bbox": [1,2,3,4], "score": 0.9}]"#).format, Format::CocoResults);
+        assert_eq!(sniff("cat.json", b"{\n  \"instances\": [\"gs://b/a.jpg\"]").format, Format::Oasis);
+        assert_eq!(sniff("sites.csv", b"site,lat,lon\nA,19.5,-155.9").format, Format::Sites);
+        assert_eq!(sniff("s.geojson", br#"{"type": "FeatureCollection", "features": []}"#).format, Format::Sites);
+        assert_eq!(sniff("data.yaml", b"names:\n  0: fish").format, Format::Yolo);
+        assert_eq!(sniff("x.txt", b"0 0.5 0.5 0.1 0.1").format, Format::Yolo);
+        assert_eq!(sniff("readme.md", b"# hello").format, Format::Unknown);
+    }
+}
