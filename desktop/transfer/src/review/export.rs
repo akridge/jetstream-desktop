@@ -235,6 +235,61 @@ pub fn default_upload(set: &LabelSet, name: &str) -> Option<String> {
     Some(format!("gs://{bucket}/{prefix}{name}"))
 }
 
+/// Upload a written version to `dest` (gs://bucket/path; a folder for YOLO versions), never
+/// replacing an object that exists. Returns the gs:// URI of the file or folder.
+pub async fn upload(client: &crate::gcs::GcsClient, path: &Path, dest: &str, progress: &crate::fileops::OpProgress) -> Result<String> {
+    use std::sync::atomic::Ordering;
+    let (bucket, mut object) = super::load::split_uri(dest.trim())?;
+    let files = version_files(path)?;
+    let folder = path.is_dir();
+    if object.is_empty() || object.ends_with('/') {
+        object.push_str(&path.file_name().context("no file name")?.to_string_lossy());
+    }
+    let object = object.trim_end_matches('/').to_string();
+    progress.total.store(files.len() as u64, Ordering::Relaxed);
+    for (file, rel) in files {
+        if progress.cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        let name = if folder { format!("{object}/{rel}") } else { object.clone() };
+        let data = std::fs::read(&file).with_context(|| format!("could not read {}", file.display()))?;
+        let crc = crc32c::crc32c(&data);
+        let len = data.len() as u64;
+        match client.upload_multipart(&bucket, &name, data, crc, true).await {
+            Ok(_) => {}
+            Err(crate::gcs::GcsError::AlreadyExists) => bail!("gs://{bucket}/{name} already exists: versions never replace files. Choose another place or name."),
+            Err(e) => bail!("Couldn't upload gs://{bucket}/{name}: {e}"),
+        }
+        progress.done.fetch_add(1, Ordering::Relaxed);
+        progress.bytes.fetch_add(len, Ordering::Relaxed);
+    }
+    Ok(format!("gs://{bucket}/{object}{}", if folder { "/" } else { "" }))
+}
+
+/// Copy a written version to a file or folder on this computer (never replacing one).
+pub fn copy_to(path: &Path, dest: &Path) -> Result<PathBuf> {
+    if path.is_file() {
+        if dest.exists() {
+            bail!("{} already exists", dest.display());
+        }
+        std::fs::copy(path, dest).with_context(|| format!("could not write {}", dest.display()))?;
+        return Ok(dest.to_path_buf());
+    }
+    // A folder: into dest (a folder the person chose) under the version's name.
+    let target = dest.join(path.file_name().context("no folder name")?);
+    if target.exists() {
+        bail!("{} already exists", target.display());
+    }
+    for (file, rel) in version_files(path)? {
+        let to = target.join(&rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&file, &to).with_context(|| format!("could not write {}", to.display()))?;
+    }
+    Ok(target)
+}
+
 /// The edit log as CSV.
 pub fn edits_csv(rows: &[(EditRow, String)]) -> String {
     let mut out = String::from("seq,time,edit,operation\n");

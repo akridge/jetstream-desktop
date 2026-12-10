@@ -366,3 +366,94 @@ pub fn groups(review: &Review) -> (Vec<GroupRow>, usize) {
     rows.truncate(300);
     (rows, count)
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MapSite {
+    pub index: u32,
+    pub key: String,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub images: usize,
+    pub reviewed: usize,
+    /// Ground-truth labels on its images (all sets when there's no ground truth).
+    pub labels: usize,
+    /// Its most common classes (name, count), up to 3.
+    pub top: Vec<(String, usize)>,
+    pub props: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MapData {
+    pub sites: Vec<MapSite>,
+    /// Images with their own position: (lat, lon, image row); a sample when there are many.
+    pub points: Vec<(f64, f64, u32)>,
+    pub points_total: usize,
+    /// Images with neither a site nor a position.
+    pub unplaced: usize,
+}
+
+/// Most image points sent to the map.
+const MAP_POINTS: usize = 20_000;
+
+/// Sites with their image and label counts, and images placed by their own coordinates.
+pub fn map(review: &Review) -> MapData {
+    let gt: Vec<usize> = {
+        let g: Vec<usize> = review.gt_sets().map(|(i, _)| i).collect();
+        if g.is_empty() {
+            (0..review.sets.len()).collect()
+        } else {
+            g
+        }
+    };
+    let n = review.sites.len();
+    let mut images = vec![0usize; n];
+    let mut reviewed = vec![0usize; n];
+    let mut labels = vec![0usize; n];
+    let mut classes: Vec<HashMap<u32, usize>> = vec![HashMap::new(); n];
+    let mut points = Vec::new();
+    let mut unplaced = 0;
+    for (i, img) in review.images.iter().enumerate() {
+        let shown = img.kind != ImageKind::Frame;
+        let site = img.site.or_else(|| img.parent.and_then(|p| review.images[p as usize].site)).map(|s| s as usize).filter(|s| *s < n);
+        if let Some(s) = site {
+            if shown {
+                images[s] += 1;
+                if review.states.get(i).is_some_and(|st| st.status != Status::Unreviewed) {
+                    reviewed[s] += 1;
+                }
+            }
+            for &si in &gt {
+                for a in review.sets[si].on_image(i as u32) {
+                    labels[s] += 1;
+                    *classes[s].entry(a.category).or_default() += 1;
+                }
+            }
+        }
+        if !shown {
+            continue;
+        }
+        match img.location() {
+            Some((lat, lon)) => points.push((lat, lon, i as u32)),
+            None if site.is_none() => unplaced += 1,
+            None => {}
+        }
+    }
+    let points_total = points.len();
+    if points.len() > MAP_POINTS {
+        let step = points.len() as f64 / MAP_POINTS as f64;
+        points = (0..MAP_POINTS).map(|k| points[(k as f64 * step) as usize]).collect();
+    }
+    let sites = review
+        .sites
+        .iter()
+        .enumerate()
+        .map(|(s, site)| {
+            let mut top: Vec<(String, usize)> = classes[s].iter().map(|(c, k)| (review.categories[*c as usize].name.clone(), *k)).collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            top.truncate(3);
+            MapSite { index: s as u32, key: site.key.clone(), name: site.name.clone(), lat: site.lat, lon: site.lon, images: images[s], reviewed: reviewed[s], labels: labels[s], top, props: site.props.clone() }
+        })
+        .collect();
+    MapData { sites, points, points_total, unplaced }
+}

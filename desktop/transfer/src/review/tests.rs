@@ -224,4 +224,10 @@ fn sites_link_by_record_field() {
     let a = key_of(&review, "survey/a.jpg");
     assert_eq!(review.sites[review.images[a as usize].site.unwrap() as usize].props, vec![("depth".to_string(), "12".to_string())]);
     let _: Value = serde_json::to_value(stats::overview(&review)).unwrap();
+    let m = stats::map(&review);
+    let s1 = m.sites.iter().find(|s| s.key == "S1").unwrap();
+    assert_eq!((s1.images, s1.labels), (1, 2));
+    assert_eq!(s1.top[0].1, 1);
+    assert_eq!(m.points, vec![(21.3, -157.8, a)]);
+    assert_eq!(m.unplaced, 4); // b, c, the video and the missing record
 }

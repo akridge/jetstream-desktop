@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "jetstream-desktop"
-version = "0.2.0"
+version = "0.2.12"
 dependencies = [
  "base64 0.22.1",
  "crc32c",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "jetstream-transfer"
-version = "0.2.0"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -10,6 +10,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod mounts;
+mod review;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -1449,6 +1450,9 @@ fn main() {
         .manage(Server::default())
         .manage(Core::default())
         .manage(mounts::Mounts::default())
+        .manage(review::Reviews::default())
+        // Full-size images and videos for Dataset review, streamed from Cloud Storage.
+        .register_asynchronous_uri_scheme_protocol("jsmedia", |ctx, request, responder| review::media_protocol(ctx.app_handle(), request, responder))
         .invoke_handler(tauri::generate_handler![
             server_status,
             server_log,
@@ -1507,7 +1511,39 @@ fn main() {
             mounts::mount_free_space,
             mounts::mount_refresh,
             mounts::mount_update,
-            mounts::mount_remove
+            mounts::mount_remove,
+            review::review_sniff,
+            review::review_discover,
+            review::review_open,
+            review::review_list,
+            review::review_delete,
+            review::review_close,
+            review::review_rename,
+            review::review_overview,
+            review::review_categories,
+            review::review_query,
+            review::review_select,
+            review::review_image,
+            review::review_frames,
+            review::review_issues,
+            review::review_map,
+            review::review_link_sites,
+            review::review_edit,
+            review::review_undo,
+            review::review_redo,
+            review::review_history,
+            review::review_set_dims,
+            review::review_probe,
+            review::review_evaluate,
+            review::review_save_version,
+            review::review_versions,
+            review::review_export_version,
+            review::review_upload_version,
+            review::review_export_edits,
+            review::review_export_images,
+            review::review_export_catalog,
+            review::review_write_report,
+            review::review_reveal
         ])
         .setup(|app| {
             build_tray(app.handle())?;

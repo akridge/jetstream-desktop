@@ -63,6 +63,34 @@ pub async fn probe(client: &GcsClient, obj: &Obj) -> Result<Probe> {
     Err(anyhow!("couldn't read the image's size"))
 }
 
+/// Probe many objects, a few at a time; returns what could be read (keyed as given).
+/// `progress.done` counts objects looked at, `failed` the ones that couldn't be read.
+pub async fn probe_many(client: &GcsClient, objects: Vec<(String, Obj)>, progress: &crate::fileops::OpProgress) -> Vec<(String, Probe)> {
+    use futures::stream::{self, StreamExt};
+    use std::sync::atomic::Ordering;
+    progress.total.store(objects.len() as u64, Ordering::Relaxed);
+    let found: Vec<Option<(String, Probe)>> = stream::iter(objects)
+        .map(|(key, obj)| async move {
+            if progress.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let result = probe(client, &obj).await;
+            progress.done.fetch_add(1, Ordering::Relaxed);
+            progress.bytes.fetch_add(HEAD.min(obj.size), Ordering::Relaxed);
+            match result {
+                Ok(p) => Some((key, p)),
+                Err(_) => {
+                    progress.failed.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    found.into_iter().flatten().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
