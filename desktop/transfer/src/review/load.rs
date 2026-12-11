@@ -210,11 +210,21 @@ pub async fn load_images(client: Option<&GcsClient>, source: &ImageSource, liste
     };
     let (objects, groups) = match source {
         ImageSource::None => (Vec::new(), HashMap::new()),
+        // A list file given as the folder: read it as a catalog.
+        ImageSource::Prefix { gcs_prefix } if is_list_file(gcs_prefix.trim().trim_end_matches('/')) => {
+            let path = gcs_prefix.trim().trim_end_matches('/');
+            let bytes = read_bytes(client, path).await?;
+            let (uris, groups) = parse_oasis(&bytes).with_context(|| format!("{path} isn't a folder or a list of images"))?;
+            resolve_uris(client, &uris, &groups, progress, &mut warnings).await?
+        }
         ImageSource::Prefix { gcs_prefix } => {
             let request = image_request(gcs_prefix, &["images", "video"])?;
             let listing = catalog::scan(need(client)?, &request, progress).await?;
             if listing.truncated {
                 warnings.push(format!("Stopped listing at {} images.", listing.files.len()));
+            }
+            if listing.files.is_empty() {
+                warnings.push(format!("No images or videos under {gcs_prefix}: check the folder under Sources."));
             }
             from_listing(&listing, None)?
         }
@@ -227,7 +237,7 @@ pub async fn load_images(client: Option<&GcsClient>, source: &ImageSource, liste
         }
         ImageSource::Catalog { path } => {
             let bytes = read_bytes(client, path).await?;
-            let (uris, groups) = parse_oasis(&bytes)?;
+            let (uris, groups) = parse_oasis(&bytes).with_context(|| format!("Couldn't read the image list {path}"))?;
             resolve_uris(client, &uris, &groups, progress, &mut warnings).await?
         }
         ImageSource::Uris { uris, groups } => resolve_uris(client, uris, groups, progress, &mut warnings).await?,
@@ -235,12 +245,61 @@ pub async fn load_images(client: Option<&GcsClient>, source: &ImageSource, liste
     Ok((objects, groups, warnings))
 }
 
-/// gs:// URIs and groups from an OASIS catalog (or a saved catalog's JSON).
-pub fn parse_oasis(bytes: &[u8]) -> Result<(Vec<String>, Groups)> {
-    let v: Value = serde_json::from_slice(bytes).context("The catalog isn't JSON")?;
-    let v = v.get("catalog").cloned().unwrap_or(v);
+/// A file that can hold a list of images (by its name).
+pub fn is_list_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".json", ".jsonl", ".txt", ".csv", ".tsv"].iter().any(|e| lower.ends_with(e))
+}
+
+/// A gs:// URI from a gs:// path or a storage.googleapis.com / storage.cloud.google.com link.
+pub fn gs_uri(s: &str) -> Option<String> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("gs://") {
+        let (bucket, path) = rest.split_once('/')?;
+        return (!bucket.is_empty() && !path.is_empty()).then(|| s.to_string());
+    }
+    for host in ["https://storage.googleapis.com/", "https://storage.cloud.google.com/", "http://storage.googleapis.com/"] {
+        if let Some(rest) = s.strip_prefix(host) {
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+            let decoded = percent_encoding::percent_decode_str(rest).decode_utf8_lossy().to_string();
+            let (bucket, path) = decoded.split_once('/')?;
+            return (!bucket.is_empty() && !path.is_empty()).then(|| format!("gs://{decoded}"));
+        }
+    }
+    None
+}
+
+/// Fields that name an entry's group (site, camera…) in a JSON list of images.
+const GROUP_KEYS: &[&str] = &["group", "site", "site_id", "site_name", "station", "station_id", "folder", "camera", "deployment"];
+
+/// Every gs:// path in a JSON value; an object's group field groups the paths inside it.
+fn walk_json(v: &Value, group: Option<&str>, uris: &mut Vec<String>, groups: &mut Groups) {
+    match v {
+        Value::String(s) if gs_uri(s).is_some() => {
+            uris.push(s.clone());
+            if let Some(g) = group {
+                groups.entry(g.to_string()).or_default().push(s.clone());
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| walk_json(x, group, uris, groups)),
+        Value::Object(m) => {
+            let own = GROUP_KEYS.iter().find_map(|k| m.get(*k)).and_then(|g| match g {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+            let g = own.as_deref().or(group);
+            m.values().for_each(|x| walk_json(x, g, uris, groups));
+        }
+        _ => {}
+    }
+}
+
+fn from_json(v: &Value) -> (Vec<String>, Groups) {
+    let v = v.get("catalog").unwrap_or(v);
     let list = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default() };
-    let map = |v: &Value| -> BTreeMap<String, Vec<String>> { v.as_object().map(|m| m.iter().map(|(k, u)| (k.clone(), list(u))).collect()).unwrap_or_default() };
+    let map = |v: &Value| -> Groups { v.as_object().map(|m| m.iter().map(|(k, u)| (k.clone(), list(u))).collect()).unwrap_or_default() };
+    // OASIS: instances (a list, or groups), instances_grouped / grouped_instances, flat_instances.
     let mut groups = BTreeMap::new();
     let mut uris = Vec::new();
     for key in ["instances_grouped", "grouped_instances"] {
@@ -259,43 +318,202 @@ pub fn parse_oasis(bytes: &[u8]) -> Result<(Vec<String>, Groups)> {
     if uris.is_empty() {
         uris = groups.values().flatten().cloned().collect();
     }
-    if uris.is_empty() {
-        bail!("The catalog has no gs:// paths");
+    if !uris.is_empty() {
+        return (uris, groups);
     }
+    // Groups as keys: {"site A": ["gs://…", …], …}.
+    if let Some(m) = v.as_object() {
+        let is_list = |x: &Value| x.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|u| u.as_str().is_some_and(|s| gs_uri(s).is_some())));
+        if !m.is_empty() && m.values().all(is_list) {
+            let groups: Groups = m.iter().map(|(k, x)| (k.clone(), list(x))).collect();
+            return (groups.values().flatten().cloned().collect(), groups);
+        }
+    }
+    // Anything else: a plain list, {"images": [...]}, objects with a uri field...
+    let mut groups = BTreeMap::new();
+    walk_json(v, None, &mut uris, &mut groups);
+    (uris, groups)
+}
+
+/// gs:// paths in text: one per line, or anywhere in CSV or JSON lines.
+fn from_text(text: &str) -> Vec<String> {
+    static FIND: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let find = FIND.get_or_init(|| regex::Regex::new(r#"(?:gs://|https?://storage\.(?:googleapis|cloud\.google)\.com/)[^\s"',;<>|\]\[{}]+"#).unwrap());
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        // A whole line is one path (names may have spaces).
+        if gs_uri(line).is_some() && !line.contains([',', '\t', '"']) {
+            out.push(line.to_string());
+        } else {
+            out.extend(find.find_iter(line).map(|m| m.as_str().to_string()));
+        }
+    }
+    out
+}
+
+/// gs:// URIs and groups from an image list: an OASIS catalog (or a saved catalog's JSON); any
+/// other JSON naming gs:// files (a plain list, `{"images": [...]}`, objects with a path field,
+/// `{"group": [...]}`); or text with gs:// paths (one per line, CSV, JSON lines).
+/// storage.googleapis.com links count as gs:// paths. When the list names images or videos,
+/// other files in it (label files, masks) are left out.
+pub fn parse_oasis(bytes: &[u8]) -> Result<(Vec<String>, Groups)> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    let (uris, groups) = match serde_json::from_str::<Value>(text) {
+        Ok(v) => from_json(&v),
+        Err(_) => (from_text(text), BTreeMap::new()),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let all: Vec<String> = uris.iter().filter_map(|u| gs_uri(u)).filter(|u| !u.ends_with('/') && seen.insert(u.clone())).collect();
+    let media = |u: &String| super::is_image_name(u) || super::is_video_name(u);
+    let uris: Vec<String> = if all.iter().any(media) { all.into_iter().filter(media).collect() } else { all };
+    if uris.is_empty() {
+        bail!("No gs:// paths of images in it (expected a list like [\"gs://bucket/folder/image.jpg\", …] or an OASIS catalog)");
+    }
+    let kept: std::collections::HashSet<&str> = uris.iter().map(String::as_str).collect();
+    let groups: Groups = groups
+        .into_iter()
+        .map(|(k, list)| (k, list.iter().filter_map(|u| gs_uri(u)).filter(|u| kept.contains(u.as_str())).collect::<Vec<_>>()))
+        .filter(|(_, list)| !list.is_empty())
+        .collect();
     Ok((uris, groups))
 }
 
-/// List the folders the URIs are in and keep their objects (URIs not found are named, unverified).
+/// Up to this many images are looked up one by one; more by listing their folders.
+const LOOKUP_ONE_BY_ONE: usize = 400;
+/// Up to this many folders are listed one by one; more by listing the folder they share.
+const LIST_FOLDERS: usize = 2000;
+
+fn folder_of(path: &str) -> String {
+    path.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default()
+}
+
+/// The objects in one folder (not its subfolders).
+async fn list_folder(client: &GcsClient, bucket: &str, folder: &str) -> Result<Vec<catalog::FileRow>> {
+    let mut rows = Vec::new();
+    let mut token = None;
+    loop {
+        let (items, _, next) = client.list_level(bucket, folder, token.as_deref(), catalog::LIST_FIELDS).await?;
+        rows.extend(items.iter().filter_map(catalog::FileRow::from_raw));
+        match next {
+            Some(t) => token = Some(t),
+            None => return Ok(rows),
+        }
+    }
+}
+
+/// Find the listed images in the bucket (sizes, generations, storage classes): one by one for a
+/// short list, else by listing the folders they're in. Images not found are kept, by name; a
+/// folder that can't be listed (no permission) doesn't stop the review.
 async fn resolve_uris(client: Option<&GcsClient>, uris: &[String], groups: &BTreeMap<String, Vec<String>>, progress: &OpProgress, warnings: &mut Vec<String>) -> Result<(Vec<Obj>, HashMap<String, String>)> {
+    let client = need(client)?;
     let mut by_bucket: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for uri in uris {
         let (b, p) = split_uri(uri)?;
         by_bucket.entry(b).or_default().push(p);
     }
-    let mut objects = Vec::new();
+    let mut objects = Vec::with_capacity(uris.len());
     for (bucket, paths) in &by_bucket {
-        // The folder all the paths are in.
-        let mut common = paths[0].rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
-        for p in paths {
-            while !p.starts_with(&common) {
-                common = common.trim_end_matches('/').rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+        let mut found: HashMap<String, catalog::FileRow> = HashMap::new();
+        let mut failed: Vec<String> = Vec::new();
+        let mut checked: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if paths.len() <= LOOKUP_ONE_BY_ONE {
+            progress.total.store(paths.len() as u64, Ordering::Relaxed);
+            let results: Vec<(String, Result<Option<Value>>)> = stream::iter(paths.iter().cloned())
+                .map(|p| async move {
+                    let r = client.get_object_raw(bucket, &p).await.map_err(|e| anyhow::anyhow!("{e}"));
+                    progress.done.fetch_add(1, Ordering::Relaxed);
+                    (p, r)
+                })
+                .buffer_unordered(16)
+                .collect()
+                .await;
+            for (p, r) in results {
+                match r {
+                    Ok(Some(raw)) => {
+                        checked.insert(p.clone());
+                        if let Some(row) = catalog::FileRow::from_raw(&raw) {
+                            found.insert(p, row);
+                        }
+                    }
+                    Ok(None) => {
+                        checked.insert(p);
+                    }
+                    Err(e) => failed.push(format!("gs://{bucket}/{p}: {e}")),
+                }
+            }
+        } else {
+            let folders: std::collections::BTreeSet<String> = paths.iter().map(|p| folder_of(p)).collect();
+            if folders.len() <= LIST_FOLDERS {
+                progress.total.store(folders.len() as u64, Ordering::Relaxed);
+                let results: Vec<(String, Result<Vec<catalog::FileRow>>)> = stream::iter(folders)
+                    .map(|folder| async move {
+                        if progress.cancel.load(Ordering::Relaxed) {
+                            return (folder, Err(anyhow::anyhow!("stopped")));
+                        }
+                        let r = list_folder(client, bucket, &folder).await;
+                        progress.done.fetch_add(1, Ordering::Relaxed);
+                        (folder, r)
+                    })
+                    .buffer_unordered(8)
+                    .collect()
+                    .await;
+                if progress.cancel.load(Ordering::Relaxed) {
+                    bail!("stopped");
+                }
+                let mut listed = std::collections::HashSet::new();
+                for (folder, r) in results {
+                    match r {
+                        Ok(rows) => {
+                            listed.insert(folder);
+                            found.extend(rows.into_iter().map(|row| (row.name.clone(), row)));
+                        }
+                        Err(e) => failed.push(format!("gs://{bucket}/{folder}: {e}")),
+                    }
+                }
+                checked.extend(paths.iter().filter(|p| listed.contains(&folder_of(p))).cloned());
+            } else {
+                // Very many folders: the folder they all share, listed once.
+                let mut common = folder_of(&paths[0]);
+                for p in paths {
+                    while !p.starts_with(&common) {
+                        common = folder_of(common.trim_end_matches('/'));
+                    }
+                }
+                let request = image_request(&format!("gs://{bucket}/{common}"), &["all"])?;
+                match catalog::scan(client, &request, progress).await {
+                    Ok(listing) => {
+                        if listing.truncated {
+                            warnings.push(format!("Stopped listing gs://{bucket}/{common} at {} files: images past that are used as named.", listing.files.len()));
+                        }
+                        found.extend(listing.files.into_iter().map(|row| (row.name.clone(), row)));
+                        if !listing.truncated {
+                            checked.extend(paths.iter().cloned());
+                        }
+                    }
+                    Err(e) if e.to_string().contains("stopped") => return Err(e),
+                    Err(e) => failed.push(format!("gs://{bucket}/{common}: {e}")),
+                }
             }
         }
-        let request = image_request(&format!("gs://{bucket}/{common}"), &["all"])?;
-        let listing = catalog::scan(need(client)?, &request, progress).await?;
-        let found: HashMap<&str, &catalog::FileRow> = listing.files.iter().map(|f| (f.name.as_str(), f)).collect();
         let mut missing = 0;
         for p in paths {
             match found.get(p.as_str()) {
                 Some(row) => objects.push(Obj::from_row(bucket, row)),
                 None => {
-                    missing += 1;
+                    if checked.contains(p) {
+                        missing += 1;
+                    }
                     objects.push(Obj { bucket: bucket.clone(), path: p.clone(), ..Default::default() });
                 }
             }
         }
         if missing > 0 {
-            warnings.push(format!("{missing} catalog entries in gs://{bucket} weren't found in the bucket."));
+            warnings.push(format!("{missing} listed images weren't found in gs://{bucket}."));
+        }
+        if !failed.is_empty() {
+            warnings.push(format!("Couldn't look up {} in gs://{bucket}, so they're used as named: {}", if failed.len() == 1 { "one place".to_string() } else { format!("{} places", failed.len()) }, failed[0]));
         }
     }
     let mut by_path = HashMap::new();
@@ -337,7 +555,9 @@ fn names_from(text: &str, name: &str) -> super::yolo::DataYaml {
 /// Label files under a folder or gs:// prefix: (path, text), with the class names if found.
 pub async fn yolo_files(client: Option<&GcsClient>, root: &str, yaml: Option<&str>, cache: &Path, progress: &OpProgress) -> Result<(Vec<(String, String)>, Option<super::yolo::DataYaml>)> {
     let mut names = None;
-    if let Some(y) = yaml.filter(|y| !y.is_empty()) {
+    // The class names: the file given, else a data.yaml given as the labels' place.
+    let is_yaml = |p: &str| p.to_ascii_lowercase().ends_with(".yaml") || p.to_ascii_lowercase().ends_with(".yml");
+    if let Some(y) = yaml.filter(|y| !y.is_empty()).or(Some(root).filter(|r| is_yaml(r))) {
         let text = String::from_utf8_lossy(&read_bytes(client, y).await?).to_string();
         names = Some(names_from(&text, y));
     }
@@ -359,7 +579,7 @@ pub async fn yolo_files(client: Option<&GcsClient>, root: &str, yaml: Option<&st
                 let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                 let generation = item.get("generation").and_then(Value::as_str).unwrap_or_default().to_string();
                 let size = item.get("size").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
-                if names.is_none() && (name.ends_with("/data.yaml") || name.ends_with("/dataset.yaml") || name.ends_with("/classes.txt")) {
+                if names.is_none() && matches!(basename(&name), "data.yaml" | "dataset.yaml" | "classes.txt") {
                     let text = String::from_utf8_lossy(&read_bytes(Some(client), &format!("gs://{bucket}/{name}")).await?).to_string();
                     names = Some(names_from(&text, &name));
                 }
@@ -371,6 +591,11 @@ pub async fn yolo_files(client: Option<&GcsClient>, root: &str, yaml: Option<&st
                 Some(t) => token = Some(t),
                 None => break,
             }
+        }
+        // A dataset folder: only the label files under labels/ (not train.txt lists of images).
+        let in_labels = |n: &str| n[prefix.len().min(n.len())..].split('/').rev().skip(1).any(|seg| seg.eq_ignore_ascii_case("labels"));
+        if found.iter().any(|(n, _, _)| in_labels(n)) {
+            found.retain(|(n, _, _)| in_labels(n));
         }
         // data.yaml usually sits one folder up from labels/.
         if names.is_none() {
@@ -433,14 +658,24 @@ pub async fn yolo_files(client: Option<&GcsClient>, root: &str, yaml: Option<&st
                 names = Some(names_from(&text, &candidate.to_string_lossy()));
             }
         }
-        let mut out = Vec::new();
+        let mut paths = Vec::new();
         for entry in walkdir::WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
             let p = entry.path();
-            if !entry.file_type().is_file() || p.extension().is_none_or(|e| e != "txt") || is_names_file(&p.to_string_lossy()) {
+            if !entry.file_type().is_file() || p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("txt")) || is_names_file(&p.to_string_lossy()) {
                 continue;
             }
-            let rel = p.strip_prefix(&base).unwrap_or(p).to_string_lossy().replace('\\', "/");
-            out.push((rel, std::fs::read_to_string(p).unwrap_or_default()));
+            let inside = p.strip_prefix(&dir).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            paths.push((p.to_path_buf(), inside));
+        }
+        // A dataset folder: only the label files under labels/ (not train.txt lists of images).
+        let in_labels = |rel: &str| rel.split('/').rev().skip(1).any(|seg| seg.eq_ignore_ascii_case("labels"));
+        if paths.iter().any(|(_, rel)| in_labels(rel)) {
+            paths.retain(|(_, rel)| in_labels(rel));
+        }
+        let mut out = Vec::new();
+        for (p, _) in paths {
+            let rel = p.strip_prefix(&base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            out.push((rel, std::fs::read_to_string(&p).unwrap_or_default()));
         }
         out.sort();
         Ok((out, names))
@@ -485,7 +720,7 @@ pub async fn load_set(client: Option<&GcsClient>, spec: &SetSpec, sets: &[LabelS
 
 /// Open a review from its spec. `listed`: a catalog listing already made (no listing again).
 pub async fn open(client: Option<&GcsClient>, spec: &ReviewSpec, listed: Option<&Listing>, cache: &Path, progress: &OpProgress) -> Result<(Review, Option<SiteLink>)> {
-    let (objects, groups, mut warnings) = load_images(client, &spec.images, listed, progress).await?;
+    let (mut objects, groups, mut warnings) = load_images(client, &spec.images, listed, progress).await?;
     let mut review = Review::default();
     progress.stage.store(2, Ordering::Relaxed);
     progress.done.store(0, Ordering::Relaxed);
@@ -497,6 +732,23 @@ pub async fn open(client: Option<&GcsClient>, spec: &ReviewSpec, listed: Option<
         let set = load_set(client, s, &sets, cache, &mut review, progress).await.with_context(|| format!("Couldn't read “{}”", s.name))?;
         warnings.extend(set.warnings.iter().map(|w| format!("{}: {w}", set.name)));
         sets.push(set);
+    }
+    // No image source: look for the images where the label files are.
+    if matches!(spec.images, ImageSource::None) {
+        if let Some(c) = client {
+            for place in image_places(spec, &sets) {
+                let request = image_request(&place, &["images", "video"])?;
+                match catalog::scan(c, &request, progress).await {
+                    Ok(listing) if !listing.files.is_empty() => {
+                        objects.extend(listing.files.iter().map(|f| Obj::from_row(&listing.bucket, f)));
+                        warnings.push(format!("No image folder was chosen: the images were looked for under {place}, where the labels are."));
+                    }
+                    Ok(_) => {}
+                    Err(e) if progress.cancel.load(Ordering::Relaxed) => return Err(e),
+                    Err(e) => warnings.push(format!("Couldn't list {place}: {e:#}")),
+                }
+            }
+        }
     }
     progress.stage.store(3, Ordering::Relaxed);
     let (images, report) = tokio::task::block_in_place(|| super::join::join(objects, &groups, &mut sets, &spec.join));
@@ -523,6 +775,53 @@ pub async fn open(client: Option<&GcsClient>, spec: &ReviewSpec, listed: Option<
     Ok((review, link))
 }
 
+/// Where to look for the images of a review without an image source: the join root, else the
+/// dataset folder of YOLO labels in a bucket (above labels/) and the folder of COCO files that
+/// name images by relative paths (above annotations/).
+fn image_places(spec: &ReviewSpec, sets: &[LabelSet]) -> Vec<String> {
+    let root = spec.join.root.trim();
+    if root.starts_with("gs://") {
+        return vec![format!("{}/", root.trim_end_matches('/'))];
+    }
+    let folder = |p: &str| p.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+    let mut places = Vec::new();
+    for (s, set) in spec.sets.iter().zip(sets) {
+        let Ok((bucket, path)) = split_uri(&s.path) else { continue };
+        let place = match set.format {
+            Format::Yolo => {
+                let dir = if path.ends_with('/') { path.clone() } else { folder(&path) };
+                match dir.rfind("labels/") {
+                    Some(at) if at == 0 || dir.as_bytes()[at - 1] == b'/' => dir[..at].to_string(),
+                    _ => dir,
+                }
+            }
+            Format::Coco | Format::Kwcoco if !set.records.iter().all(|r| r.file_name.starts_with("gs://")) => {
+                let dir = folder(&path);
+                let name = basename(dir.trim_end_matches('/')).to_ascii_lowercase();
+                if LABEL_FOLDERS.contains(&name.as_str()) {
+                    folder(dir.trim_end_matches('/'))
+                } else {
+                    dir
+                }
+            }
+            _ => continue,
+        };
+        // Not a whole bucket.
+        if !place.is_empty() {
+            places.push(format!("gs://{bucket}/{place}"));
+        }
+    }
+    places.sort();
+    places.dedup();
+    let mut out: Vec<String> = Vec::new();
+    for p in places {
+        if !out.iter().any(|o| p.starts_with(o.as_str())) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 pub async fn read_sites(client: Option<&GcsClient>, spec: &SitesSpec) -> Result<(Vec<super::Site>, Vec<String>)> {
     let bytes = read_bytes(client, &spec.path).await?;
     let table = super::sites::read_table(&bytes, &spec.path)?;
@@ -538,6 +837,9 @@ pub struct Suggestion {
     pub detail: String,
     pub role: Role,
     pub size: u64,
+    /// YOLO labels: the data.yaml found with them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yaml: Option<String>,
 }
 
 const LABEL_FOLDERS: &[&str] = &["labels", "label", "annotations", "annotation", "anns", "predictions", "preds", "results", "detections", "runs", "gt", "ground_truth", "meta", "metadata", "sites"];
@@ -573,7 +875,7 @@ pub async fn discover(client: &GcsClient, bucket: &str, prefix: &str) -> Result<
         for p in prefixes {
             let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
             if name == "labels" {
-                out.push(Suggestion { path: format!("gs://{bucket}/{p}"), format: Format::Yolo, detail: "Folder of YOLO label files".into(), role: guess_role(&p), size: 0 });
+                out.push(Suggestion { path: format!("gs://{bucket}/{p}"), format: Format::Yolo, detail: "Folder of YOLO label files".into(), role: guess_role(&p), size: 0, yaml: None });
             } else if LABEL_FOLDERS.contains(&name.as_str()) || name.starts_with("pred") {
                 levels.push(p);
             }
@@ -591,8 +893,22 @@ pub async fn discover(client: &GcsClient, bucket: &str, prefix: &str) -> Result<
             let head = client.download_range(bucket, &name, None, 0, HEAD - 1).await.unwrap_or_default();
             let s = sniff(&name, &head);
             if s.format != Format::Unknown {
-                out.push(Suggestion { path: uri, format: s.format, detail: s.detail, role: if s.format == Format::CocoResults { Role::Predictions } else { guess_role(&name) }, size });
+                out.push(Suggestion { path: uri, format: s.format, detail: s.detail, role: if s.format == Format::CocoResults { Role::Predictions } else { guess_role(&name) }, size, yaml: None });
             }
+        }
+    }
+    // A data.yaml goes with the labels/ folders next to (or under) it, not as labels of its own.
+    let yamls: Vec<String> = out.iter().filter(|s| s.format == Format::Yolo && !s.path.ends_with('/')).map(|s| s.path.clone()).collect();
+    for yaml in yamls {
+        let folder = yaml.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+        let mut used = false;
+        for s in out.iter_mut().filter(|s| s.format == Format::Yolo && s.path.ends_with('/') && s.path.starts_with(&folder) && s.yaml.is_none()) {
+            s.yaml = Some(yaml.clone());
+            s.detail = format!("Folder of YOLO label files, classes from {}", basename(&yaml));
+            used = true;
+        }
+        if used {
+            out.retain(|s| s.path != yaml);
         }
     }
     Ok(out)
@@ -611,6 +927,19 @@ mod tests {
         let (u, _) = parse_oasis(br#"{"catalog": {"flat_instances": ["gs://b/x.jpg"], "grouped_instances": {}}}"#).unwrap();
         assert_eq!(u, vec!["gs://b/x.jpg"]);
         assert!(parse_oasis(b"{}").is_err());
+        // Other lists of images.
+        let (u, g) = parse_oasis(br#"["gs://b/a/1.jpg", "gs://b/a/2.JPG", "gs://b/a/1.jpg"]"#).unwrap();
+        assert_eq!((u.len(), g.len()), (2, 0));
+        let (u, g) = parse_oasis(br#"{"S1": ["gs://b/a/1.jpg"], "S2": ["gs://b/b/2.jpg"]}"#).unwrap();
+        assert_eq!((u.len(), g["S2"].len()), (2, 1));
+        let (u, g) = parse_oasis(br#"[{"path": "gs://b/a/1.jpg", "site": 7, "labels": "gs://b/a/1.txt"}]"#).unwrap();
+        assert_eq!((u, g["7"].len()), (vec!["gs://b/a/1.jpg".to_string()], 1));
+        let (u, _) = parse_oasis("\u{feff}gs://b/a/one two.jpg\r\n\"gs://b/c.png\",x\n{\"uri\": \"gs://b/d.webp\"}\n".as_bytes()).unwrap();
+        assert_eq!(u, vec!["gs://b/a/one two.jpg", "gs://b/c.png", "gs://b/d.webp"]);
+        let (u, _) = parse_oasis(br#"["https://storage.googleapis.com/b/a%20b/1.jpg?x=1"]"#).unwrap();
+        assert_eq!(u, vec!["gs://b/a b/1.jpg"]);
+        assert!(parse_oasis(br#"["a.jpg", "gs://b/"]"#).is_err());
+        assert!(is_list_file("gs://b/list.JSON") && !is_list_file("gs://b/images/"));
     }
 
     #[test]

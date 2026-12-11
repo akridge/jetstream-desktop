@@ -1534,6 +1534,7 @@ fn main() {
             review::review_history,
             review::review_set_dims,
             review::review_probe,
+            review::review_probe_one,
             review::review_evaluate,
             review::review_save_version,
             review::review_versions,

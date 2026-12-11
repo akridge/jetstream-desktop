@@ -283,7 +283,7 @@ pub struct FileRow {
 }
 
 impl FileRow {
-    fn from_raw(raw: &serde_json::Value) -> Option<Self> {
+    pub fn from_raw(raw: &serde_json::Value) -> Option<Self> {
         let s = |key: &str| raw.get(key).and_then(|v| v.as_str()).map(str::to_string);
         let meta = |key: &str| raw.get("metadata").and_then(|m| m.get(key)).and_then(|v| v.as_str()).and_then(|v| v.trim().parse::<i64>().ok());
         Some(Self {
@@ -458,7 +458,7 @@ impl Filters {
     }
 }
 
-const LIST_FIELDS: &str = "name,size,contentType,storageClass,crc32c,md5Hash,generation,timeCreated,metadata";
+pub const LIST_FIELDS: &str = "name,size,contentType,storageClass,crc32c,md5Hash,generation,timeCreated,metadata";
 
 /// List gs://bucket/prefix and keep the files that pass the filters. `progress.done` counts
 /// objects looked at, `progress.skipped` the ones filtered out, `progress.bytes` the bytes kept.

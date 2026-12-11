@@ -13,6 +13,8 @@
     src = null,
     fallback = null,
     natural = null,
+    /** What to say while the picture's size isn't known. */
+    waiting = 'Loading the picture…',
     video = null,
     tool = 'select',
     target = null,
@@ -22,6 +24,8 @@
     onselect,
     oncommit,
     onnatural,
+    /** The full-size picture didn't load. */
+    onfail,
     onframe,
   } = $props();
 
@@ -374,7 +378,7 @@
         <!-- A blank of the picture's size shows where it is until (or if it never) loads. -->
         <div class="blank"></div>
         {#if fallback && !imgLoaded}<img src={fallback} alt="" draggable="false" />{/if}
-        {#if src}<img src={src} alt="" draggable="false" class:hidden={!imgLoaded} onload={(e) => { imgLoaded = true; onnatural?.([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight]); }} onerror={() => (imgLoaded = false)} />{/if}
+        {#if src}<img src={src} alt="" draggable="false" class:hidden={!imgLoaded} onload={(e) => { imgLoaded = true; onnatural?.([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight]); }} onerror={() => { imgLoaded = false; onfail?.(); }} />{/if}
       {/if}
       <svg viewBox="0 0 {size[0]} {size[1]}" width={size[0] * s} height={size[1] * s}>
         {#each anns as a (a.key)}
@@ -419,9 +423,9 @@
     </div>
   {:else}
     <div class="waiting">
-      {#if src}<img src={src} alt="" class="probe" onload={(e) => onnatural?.([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])} />{/if}
+      {#if src}<img src={src} alt="" class="probe" onload={(e) => onnatural?.([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])} onerror={() => onfail?.()} />{/if}
       {#if video}<!-- svelte-ignore a11y_media_has_caption --><video src={video.src} preload="metadata" class="probe" onloadedmetadata={(e) => onnatural?.([e.currentTarget.videoWidth, e.currentTarget.videoHeight])}></video>{/if}
-      <span>Loading the picture…</span>
+      <span>{waiting}</span>
     </div>
   {/if}
   {#if cursor && size && (tool === 'box' || tool === 'poly')}

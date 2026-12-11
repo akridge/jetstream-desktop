@@ -15,6 +15,13 @@ fn has(text: &str, key: &str) -> bool {
     text.contains(&format!("\"{key}\""))
 }
 
+/// Names files in a bucket (a list of images).
+fn has_gs(text: &str) -> bool {
+    text.contains("gs://") || text.contains("storage.googleapis.com/") || text.contains("storage.cloud.google.com/")
+}
+
+const IMAGE_LIST: &str = "List of images (gs:// paths)";
+
 pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
     let lower = name.to_ascii_lowercase();
     let text = String::from_utf8_lossy(head);
@@ -28,7 +35,9 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
         return out(Format::Yolo, "Folder of YOLO label files");
     }
     if lower.ends_with(".txt") {
-        return out(Format::Yolo, "YOLO label file");
+        let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let numbers = !line.is_empty() && line.split_whitespace().all(|t| t.parse::<f64>().is_ok());
+        return if !numbers && has_gs(text) { out(Format::Oasis, IMAGE_LIST) } else { out(Format::Yolo, "YOLO label file") };
     }
     if lower.ends_with(".zip") || lower.ends_with(".gz") {
         return out(Format::Unknown, "Compressed files aren't read yet: unzip it first");
@@ -36,12 +45,20 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
     if lower.ends_with(".csv") || lower.ends_with(".tsv") {
         let header = text.lines().next().unwrap_or("").to_ascii_lowercase();
         let lat = ["lat", "latitude", "decimallatitude"].iter().any(|k| header.split([',', '\t', ';']).any(|h| h.trim().trim_matches('"') == *k));
-        return if lat { out(Format::Sites, "Site table with latitude and longitude") } else { out(Format::Unknown, "Table without a latitude column") };
+        return if lat {
+            out(Format::Sites, "Site table with latitude and longitude")
+        } else if has_gs(text) {
+            out(Format::Oasis, IMAGE_LIST)
+        } else {
+            out(Format::Unknown, "Table without a latitude column or gs:// paths")
+        };
     }
     match first {
         Some('[') => {
             if has(text, "image_id") {
                 out(Format::CocoResults, "COCO results (a model's predictions)")
+            } else if has_gs(text) {
+                out(Format::Oasis, IMAGE_LIST)
             } else if text.to_ascii_lowercase().contains("\"lat") {
                 out(Format::Sites, "Site list")
             } else {
@@ -61,6 +78,8 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
                 out(Format::Oasis, "Image catalog (OASIS JSON)")
             } else if has(text, "sites") {
                 out(Format::Sites, "Site list")
+            } else if has_gs(text) {
+                out(Format::Oasis, IMAGE_LIST)
             } else {
                 out(Format::Unknown, "JSON that isn't labels, a catalog or sites")
             }
@@ -70,6 +89,8 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
             let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
             if !line.is_empty() && line.split_whitespace().all(|t| t.parse::<f64>().is_ok()) {
                 out(Format::Yolo, "YOLO label file")
+            } else if has_gs(text) {
+                out(Format::Oasis, IMAGE_LIST)
             } else {
                 out(Format::Unknown, "Not a label file JetStream reads")
             }
@@ -93,5 +114,13 @@ mod tests {
         assert_eq!(sniff("data.yaml", b"names:\n  0: fish").format, Format::Yolo);
         assert_eq!(sniff("x.txt", b"0 0.5 0.5 0.1 0.1").format, Format::Yolo);
         assert_eq!(sniff("readme.md", b"# hello").format, Format::Unknown);
+        // Lists of images, in any shape.
+        assert_eq!(sniff("list.json", b"[\"gs://b/a.jpg\", \"gs://b/b.jpg\"]").format, Format::Oasis);
+        assert_eq!(sniff("list.json", br#"{"images": ["gs://b/a.jpg"]}"#).format, Format::Oasis);
+        assert_eq!(sniff("list.json", br#"[{"uri": "gs://b/a.jpg", "lat": 19.5, "lon": -155.9}]"#).format, Format::Oasis);
+        assert_eq!(sniff("list.txt", b"gs://b/a.jpg\ngs://b/b.jpg\n").format, Format::Oasis);
+        assert_eq!(sniff("list.csv", b"path,site\ngs://b/a.jpg,A\n").format, Format::Oasis);
+        assert_eq!(sniff("list.jsonl", b"{\"path\": \"gs://b/a.jpg\"}\n").format, Format::Oasis);
+        assert_eq!(sniff("coco.json", br#"{"images":[{"id":1,"file_name":"gs://b/a.jpg"}],"annotations":[]}"#).format, Format::Coco);
     }
 }

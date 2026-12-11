@@ -41,7 +41,14 @@
   let detail = $state(null);
   let error = $state('');
   let preview = $state(null);
+  /** The preview's size: the picture's shape, enough for labels in 0–1 units (YOLO). */
+  let previewSize = $state(null);
   let natural = $state(null);
+  /** Reading the picture's size from its header (labels that don't give it), or why that failed. */
+  let probing = $state(false);
+  let sizeError = $state('');
+  /** Why the full-size picture didn't load. */
+  let fullError = $state('');
   let allowCold = $state(false);
   let tool = $state('select');
   let selected = $state(null);
@@ -87,6 +94,12 @@
   });
   // Pixel labels on a full-size picture can use its real size; a preview's size is only its shape.
   let realNatural = $derived(natural && (fullSrc || video) ? natural : null);
+  /** Every label set in 0–1 units (YOLO): any picture of the right shape will do to draw them. */
+  let unitsOnly = $derived(sets.length > 0 && sets.every((s) => s.units === 'normalized'));
+  /** No way to learn the size (not in storage, or it couldn't be read): a 4:3 blank for 0–1 labels. */
+  let nominal = $derived(!!item && unitsOnly && !uprightSize(item) && !realNatural && !previewSize && !probing && (item.missing || (item.kind !== 'still' && !video) || (!!sizeError && (!fullSrc || !!fullError))));
+  let canvasNatural = $derived(realNatural || (unitsOnly && previewSize) || (nominal ? [1000, 750] : null));
+  let waiting = $derived(probing ? 'Reading the picture’s size…' : sizeError && (!fullSrc || fullError) ? `${sizeError}${fullError ? ` ${fullError}` : ''}` : 'Loading the picture…');
 
   async function load() {
     if (index == null || !session.id) return;
@@ -101,10 +114,14 @@
         note = d.item.state.note || '';
         selected = null;
         natural = null;
+        previewSize = null;
+        sizeError = '';
+        fullError = '';
         currentFrame = null;
         allowCold = false;
         loadPreview(d.item);
         loadFrames(d.item);
+        readSize(d.item);
       }
     } catch (err) {
       error = String(err?.message || err);
@@ -116,10 +133,45 @@
     if (!it.entry || it.kind !== 'still' || it.missing) return;
     try {
       const r = await thumbnail({ bucket: it.bucket, path: it.entry.path, generation: it.entry.generation || null, size: it.entry.size || 0, contentType: it.entry.content_type || null, storageClass: it.entry.storage_class || null, allowCold: false, maxMib: 64, edge: 1024 });
-      if (detail?.item?.index === it.index) preview = r.data_url || null;
+      if (detail?.item?.index !== it.index || !r.data_url) return;
+      preview = r.data_url;
+      const probe = new Image();
+      probe.onload = () => {
+        if (detail?.item?.index === it.index && probe.naturalWidth > 0) previewSize = [probe.naturalWidth, probe.naturalHeight];
+      };
+      probe.src = r.data_url;
     } catch {
       /* the full-size picture may still load */
     }
+  }
+
+  /** The picture's size from its header, when the labels don't give it (YOLO): labels are drawn
+   * as soon as it's known, without waiting for the full-size picture. */
+  async function readSize(it) {
+    if (it.kind !== 'still' || it.missing || !it.entry || uprightSize(it)) return;
+    probing = true;
+    try {
+      const probe = await review('probe_one', { id: session.id, index: it.index, allowCold: false });
+      if (probe && detail?.item?.index === it.index) await load();
+    } catch (err) {
+      if (detail?.item?.index === it.index) sizeError = String(err?.message || err);
+    } finally {
+      if (detail?.item?.index === it.index) probing = false;
+    }
+  }
+
+  /** The full-size picture didn't load: ask the app why (it answers with a status and a reason). */
+  async function fullFailed() {
+    const src = fullSrc;
+    if (!src) return;
+    let why = 'The full-size picture didn’t load';
+    try {
+      const r = await fetch(src, { headers: { Range: 'bytes=0-0' } });
+      if (!r.ok) why += ` (${r.status}: ${(await r.text()).slice(0, 200)})`;
+    } catch (err) {
+      why += ` (${String(err?.message || err)})`;
+    }
+    if (src === fullSrc) fullError = `${why}${preview ? ': showing the preview.' : '.'}`;
   }
 
   async function loadFrames(it) {
@@ -332,7 +384,11 @@
           </div>
         {/if}
         {#if item.missing}
-          <div class="notice"><TriangleAlert size={16} /><span>This image isn't in the image source. Its labels are drawn on a blank picture.</span></div>
+          <div class="notice"><TriangleAlert size={16} /><span>This image isn't in the image source. Its labels are drawn on a blank picture{nominal ? ' (its size isn’t known: 4:3)' : ''}.</span></div>
+        {:else if nominal}
+          <div class="notice"><TriangleAlert size={16} /><span>{[fullError, `${sizeError || 'The picture’s size isn’t known'}: its labels are drawn on a 4:3 blank.`].filter(Boolean).join(' ')}</span></div>
+        {:else if fullError}
+          <div class="notice"><TriangleAlert size={16} /><span>{fullError}</span></div>
         {/if}
         {#key item.index}
           <LabelCanvas
@@ -343,7 +399,8 @@
             minScore={session.minScore}
             src={fullSrc}
             fallback={preview}
-            natural={realNatural}
+            natural={canvasNatural}
+            {waiting}
             {video}
             tool={canDraw || tool === 'select' || tool === 'pan' ? tool : 'select'}
             {target}
@@ -353,6 +410,7 @@
             onselect={(k) => (selected = k)}
             oncommit={commit}
             onnatural={gotNatural}
+            onfail={fullFailed}
             onframe={(f) => (currentFrame = f)}
           />
         {/key}

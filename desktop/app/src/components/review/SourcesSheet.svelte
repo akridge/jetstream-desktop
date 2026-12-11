@@ -13,7 +13,7 @@
   import Sheet from '../Sheet.svelte';
   import { session } from '../../lib/review.svelte.js';
   import { catalogDiscard, pickLabelFiles, reviewDiscover, reviewSniff } from '../../lib/platform.js';
-  import { FORMAT_NAMES, setFromPath, splitGs } from '../../lib/review.js';
+  import { FORMAT_NAMES, setFromPath, splitGs, toGs } from '../../lib/review.js';
   import { bytes } from '../../lib/format.js';
 
   /** `initial`: a spec (or part of one) to start from; `id`: the open review whose sources change. */
@@ -46,10 +46,13 @@
   let found = $state(null);
   let finding = $state(false);
 
-  const gs = (p) => (p.trim().startsWith('gs://') ? p.trim() : `gs://${p.trim().replace(/^\/+/, '')}`);
+  /** A bucket path as gs://: pasted links work too, and a bare bucket/path. */
+  const gs = (p) => toGs(p) || `gs://${p.trim().replace(/^\/+/, '')}`;
+  /** A file on this computer as is, a bucket link as gs://. */
+  const fileOrGs = (p) => toGs(p) || p.trim();
 
   async function addPath(path, folder = false) {
-    path = path.trim();
+    path = fileOrGs(path);
     if (!path || sets.some((s) => s.path === path)) return;
     let sniffed = null;
     try {
@@ -107,17 +110,21 @@
         catalogPath = f.path;
       } else if (!sets.some((s) => s.path === f.path)) {
         const entry = setFromPath(f.path, f, sets.length);
-        sets.push({ ...entry, role: f.role, yolo_task: null, yolo_yaml: null, pair_with: null, detail: f.detail, error: '' });
+        sets.push({ ...entry, role: f.role, yolo_task: null, yolo_yaml: f.yaml || null, pair_with: null, detail: f.detail, error: '' });
       }
     }
     found = null;
   }
 
+  /** A list of images (JSON, text or CSV) typed in where the folder goes. */
+  let prefixIsList = $derived(kind === 'prefix' && /\.(json|jsonl|txt|csv|tsv)\/?$/i.test(gs(prefix)));
+
   function spec() {
     let images;
-    if (kind === 'prefix') images = { kind: 'prefix', gcs_prefix: gs(prefix).replace(/\/?$/, '/') };
+    if (prefixIsList) images = { kind: 'catalog', path: gs(prefix).replace(/\/+$/, '') };
+    else if (kind === 'prefix') images = { kind: 'prefix', gcs_prefix: gs(prefix).replace(/\/?$/, '/') };
     else if (kind === 'listing') images = { kind: 'listing', request: listing };
-    else if (kind === 'catalog') images = { kind: 'catalog', path: catalogPath.trim() };
+    else if (kind === 'catalog') images = { kind: 'catalog', path: fileOrGs(catalogPath) };
     else if (kind === 'uris') images = uris;
     else images = { kind: 'none' };
     const linkSpec = link === 'folder' ? { mode: 'folder', index: Number(folderIndex) || 0 } : link === 'regex' ? { mode: 'regex', pattern: regex, group: Number(regexGroup) || 0 } : { mode: link };
@@ -125,7 +132,7 @@
       name: name.trim() || defaultName(),
       images,
       sets: sets.map((s) => ({ name: s.name.trim() || 'labels', role: s.role, path: s.path, format: s.format || null, yolo_task: s.format === 'yolo' ? s.yolo_task || null : null, yolo_yaml: s.yolo_yaml || null, pair_with: s.format === 'coco_results' && s.pair_with != null && s.pair_with !== '' ? Number(s.pair_with) : null, label_space: s.label_space || 'auto' })),
-      sites: sitesPath.trim() ? { path: sitesPath.trim(), key: siteKey.trim() || null, lat: siteLat.trim() || null, lon: siteLon.trim() || null, link: linkSpec } : null,
+      sites: sitesPath.trim() ? { path: fileOrGs(sitesPath), key: siteKey.trim() || null, lat: siteLat.trim() || null, lon: siteLon.trim() || null, link: linkSpec } : null,
       join: { ignore_case: ignoreCase, strip_prefix: stripPrefix.trim(), root: root.trim() ? gs(root).replace(/\/?$/, '/') : '' },
     };
   }
@@ -171,7 +178,7 @@
     <legend class="label">Images</legend>
     <div class="seg" role="radiogroup">
       <label><input type="radio" bind:group={kind} value="prefix" /> Bucket folder</label>
-      <label><input type="radio" bind:group={kind} value="catalog" /> Catalog file</label>
+      <label><input type="radio" bind:group={kind} value="catalog" /> List of images</label>
       {#if listing}<label><input type="radio" bind:group={kind} value="listing" /> From Catalogs</label>{/if}
       {#if uris}<label><input type="radio" bind:group={kind} value="uris" /> Saved list</label>{/if}
       <label><input type="radio" bind:group={kind} value="none" /> Named by the labels</label>
@@ -181,13 +188,13 @@
         <input class="input mono" placeholder="gs://bucket/folder/" bind:value={prefix} aria-label="Images folder" />
         <button class="btn" type="button" onclick={discover} disabled={finding || !prefix.trim()} title="Look for label files, catalogs and site tables in this folder"><Search size={15} />{finding ? 'Looking…' : 'Find label files here'}</button>
       </div>
-      <p class="hint">Every image and video under this folder (and its subfolders).</p>
+      <p class="hint">{prefixIsList ? 'That’s a file: it’s read as a list of images (gs:// paths).' : 'Every image and video under this folder (and its subfolders).'}</p>
     {:else if kind === 'catalog'}
       <div class="row">
-        <input class="input mono" placeholder="gs://bucket/catalog.json or a file on this computer" bind:value={catalogPath} aria-label="Catalog file" />
+        <input class="input mono" placeholder="gs://bucket/images.json or a file on this computer" bind:value={catalogPath} aria-label="List of images" />
         <button class="btn" type="button" onclick={async () => { const p = await pickLabelFiles({ multiple: false }); if (p?.[0]) catalogPath = p[0]; }}>Choose…</button>
       </div>
-      <p class="hint">An image catalog (OASIS JSON: gs:// paths, grouped by site or folder).</p>
+      <p class="hint">A list of images in a bucket: JSON with gs:// paths (a plain list, objects with a path field, or an OASIS catalog grouped by site), or a text or CSV file with gs:// paths.</p>
     {:else if kind === 'listing'}
       <p class="hint">The listing built in Catalogs: <span class="mono">{listing.gcs_prefix}</span>. Opened again later, the folder is listed afresh.</p>
     {:else if kind === 'uris'}

@@ -252,6 +252,20 @@ export const MAP_TILES = {
   ocean: { name: 'Ocean (Esri)', url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}', attribution: 'Tiles &copy; Esri, GEBCO, NOAA, National Geographic', maxZoom: 13 },
 };
 
+/** A gs:// URI from what people paste: gs://…, a Cloud Console browser link, or a
+ * storage.googleapis.com / storage.cloud.google.com link. Null for anything else. */
+export function toGs(text) {
+  const t = (text || '').trim();
+  if (/^gs:\/\//i.test(t)) return `gs://${t.slice(5)}`;
+  const m = /^https?:\/\/(?:console\.cloud\.google\.com\/storage\/browser\/(?:_details\/)?|storage\.googleapis\.com\/|storage\.cloud\.google\.com\/)([^?#;]+)/i.exec(t);
+  if (!m) return null;
+  try {
+    return `gs://${decodeURIComponent(m[1])}`;
+  } catch {
+    return `gs://${m[1]}`;
+  }
+}
+
 /** A gs:// URI split: { bucket, path }. */
 export function splitGs(uri) {
   const m = /^gs:\/\/([^/]+)\/?(.*)$/.exec((uri || '').trim());

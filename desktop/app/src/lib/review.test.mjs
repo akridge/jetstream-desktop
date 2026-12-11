@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { apply, boxToSet, compose, dragBox, frame, inRing, invert, mapBox, mediaUrl, nearestEdge, orientMatrix, ringBounds, setFromPath, splitGs, tidy, uprightSize } from './review.js';
+import { apply, boxToSet, compose, dragBox, frame, inRing, invert, mapBox, mediaUrl, nearestEdge, orientMatrix, ringBounds, setFromPath, splitGs, tidy, toGs, uprightSize } from './review.js';
 
 const close = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < 1e-9);
 
@@ -81,4 +81,14 @@ test('paths, media URLs and new label sets', () => {
   assert.equal(preds.role, 'predictions');
   assert.equal(setFromPath('C:\\data\\train.kwcoco.json', { format: 'unknown' }).format, null);
   assert.equal(setFromPath('C:\\data\\train.kwcoco.json', null).name, 'train');
+});
+
+test('bucket links people paste become gs:// paths', () => {
+  assert.equal(toGs(' gs://b/survey/ '), 'gs://b/survey/');
+  assert.equal(toGs('https://console.cloud.google.com/storage/browser/b/survey/site%201?project=p'), 'gs://b/survey/site 1');
+  assert.equal(toGs('https://console.cloud.google.com/storage/browser/_details/b/lists/images.json;tab=live_object'), 'gs://b/lists/images.json');
+  assert.equal(toGs('https://storage.googleapis.com/b/a/1.jpg'), 'gs://b/a/1.jpg');
+  assert.equal(toGs('https://storage.cloud.google.com/b/a/1.jpg?authuser=0'), 'gs://b/a/1.jpg');
+  assert.equal(toGs('C:\\data\\labels.json'), null);
+  assert.equal(toGs('b/survey/'), null);
 });

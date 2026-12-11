@@ -15,6 +15,10 @@ the next version are kept by the release bump; otherwise it adds them from commi
 - **Evaluate:** mAP, precision, recall and F1 per class, precision–recall curves and a clickable confusion matrix.
 - **Versions:** changes are kept on this computer as you work; save a corrected label set as a new version (COCO, kwcoco, COCO results or YOLO), save it anywhere, or upload it beside the original without replacing anything.
 - **Videos (add-on):** turn on video playback in Settings › Dataset review to play videos with their labelled frames (on Linux this needs the GStreamer plugins).
+- **Image lists:** the images can be a list of `gs://` paths: a plain JSON list, `{"images": [...]}`, objects with a path and a site, an OASIS catalog, or a text or CSV file. Links copied from the Cloud console work too.
+    - A short list is looked up file by file; a long one is found by listing only the folders it uses.
+    - A folder that can't be listed doesn't stop the review.
+- **YOLO datasets:** a `labels/` folder or `data.yaml` is read on its own, without `train.txt` lists. Without an image folder, the images are found above `labels/`. The viewer reads each picture's size itself, so labels show without waiting for the full-size picture, and it says why when that picture doesn't load.
 
 ## 0.2.12
 

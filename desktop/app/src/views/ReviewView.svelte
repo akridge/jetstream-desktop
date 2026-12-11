@@ -142,6 +142,13 @@
       </div>
     </header>
 
+    {#if session.error}
+      <div class="card error row-error">
+        <span class="grow">{session.error}</span>
+        <button class="btn sm icon ghost" onclick={() => (session.error = '')} title="Dismiss" aria-label="Dismiss"><X size={15} /></button>
+      </div>
+    {/if}
+
     <div class="tabs" role="tablist">
       {#each TABS as [key, label] (key)}
         <button role="tab" aria-selected={session.tab === key} class:on={session.tab === key} onclick={() => go(key)}>
@@ -307,6 +314,12 @@
   .notice,
   .error {
     padding: 14px 16px;
+  }
+  .row-error {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 8px 8px 16px;
   }
   .error {
     color: var(--danger);

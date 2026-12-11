@@ -398,6 +398,35 @@ pub fn review_set_dims(reviews: tauri::State<'_, Reviews>, id: String, index: u3
     })
 }
 
+/// Read one image's header for the viewer, when its size isn't known (YOLO labels don't give it):
+/// the size, EXIF turn and GPS position, kept with the review. None for videos, images not in
+/// storage, and cold storage unless `allow_cold`.
+#[tauri::command]
+pub async fn review_probe_one(core: tauri::State<'_, Core>, reviews: tauri::State<'_, Reviews>, id: String, index: u32, allow_cold: Option<bool>) -> Result<Option<review::Probe>, String> {
+    let open = reviews.get(&id)?;
+    let (key, obj) = {
+        let r = open.lock().unwrap();
+        let Some(img) = r.review.images.get(index as usize) else { return Err("No such image".into()) };
+        if img.probe.is_some() {
+            return Ok(img.probe);
+        }
+        let Some(obj) = img.object.clone().filter(|_| img.kind == review::ImageKind::Still) else { return Ok(None) };
+        (img.key.clone(), obj)
+    };
+    if !allow_cold.unwrap_or(false) && jetstream_transfer::thumbs::is_cold(obj.storage_class.as_deref()) {
+        return Ok(None);
+    }
+    let client = core.client()?;
+    let probe = review::probe::probe(&client, &obj).await.map_err(|e| format!("Couldn't read the picture's size: {e:#}"))?;
+    let mut r = open.lock().unwrap();
+    if let Some(i) = r.review.image_index(&key) {
+        r.review.images[i as usize].probe = Some(probe);
+    }
+    r.store.save_probes(&[(key, probe)]).map_err(err)?;
+    r.issues = None;
+    Ok(Some(probe))
+}
+
 /// Read image headers (size, EXIF orientation, GPS) for images whose size isn't known, or all
 /// with `all`; cold-storage images only with `allow_cold`. Emits "cloud-op-progress".
 #[tauri::command]

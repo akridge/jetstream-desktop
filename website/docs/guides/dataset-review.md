@@ -4,8 +4,16 @@ Look through the images in a bucket with their labels, and a model's predictions
 
 ## What it reads
 
-- **Images:** every picture and video under a bucket folder, a catalog (OASIS JSON, on your computer or in a bucket), a listing built in Catalogs, or only the images the label files name.
-- **Labels and predictions:** COCO, kwcoco (including videos and their frames), COCO results, and YOLO (boxes, outlines, rotated boxes and keypoints, with `data.yaml` or `classes.txt`). Each file is either **Ground truth** or **Predictions**; add as many as you like. Files can be on your computer or in a bucket. **Find label files here** looks in the images' folder for you.
+- **Images:** every picture and video under a bucket folder, a list of images, a listing built in Catalogs, or only the images the label files name.
+    - A **list of images** can be on your computer or in a bucket. It can be JSON with `gs://` paths, in any of these forms:
+        - a plain list: `["gs://bucket/survey/a.jpg", …]`
+        - `{"images": [...]}`
+        - objects with a path field, where a `site` or `group` field groups them
+        - an OASIS catalog
+    - It can also be a text or CSV file with `gs://` paths. Links copied from the Cloud console or `storage.googleapis.com` work too.
+    - A list file typed where the folder goes is read as a list. Adding one under **Files…** makes it the images.
+    - With **Named by the labels**, the images are looked for next to the label files: the dataset folder above `labels/` for YOLO, and the folder above `annotations/` for COCO.
+- **Labels and predictions:** COCO, kwcoco (including videos and their frames), COCO results, and YOLO (boxes, outlines, rotated boxes and keypoints, with `data.yaml` or `classes.txt`). Each file is either **Ground truth** or **Predictions**; add as many as you like. Files can be on your computer or in a bucket. **Find label files here** looks in the images' folder for you; it pairs a YOLO `labels/` folder with the `data.yaml` next to it. A YOLO set can be the `labels/` folder or the `data.yaml` itself. In a dataset folder, only the `.txt` files under `labels/` are read, not lists such as `train.txt`.
 - **Sites (optional):** a CSV or JSON table of sites with latitude and longitude. Images are matched to sites by their catalog group, a folder in their path, part of the file name, a pattern, or a site field in the labels.
 
 Images and labels are matched by name: the full path first, then the end of the path, then the file name, then the name without its extension. Overview › **How the files matched** shows how each label file matched, and which records matched nothing or more than one file. If the label files use paths from another computer (`/data/coco/images/…`), set **Remove from the start of label paths** under **Matching names**.
@@ -17,7 +25,7 @@ Opening the same images and label files again continues the same review, with it
 Counts, review progress, each label set's statistics (labels per image, object size, shape, confidence and where in the picture objects are), the classes and how many labels each set has of them, groups (sites or folders), storage classes and tags. Click a class, group or tag to browse those images.
 
 - **Rename** or **merge** classes, or **add** one.
-- **Read sizes:** YOLO labels are fractions of the picture, so drawing them needs each image's size. JetStream reads only the first few kilobytes of each file (and its EXIF orientation, so sideways phone pictures are shown upright).
+- **Read sizes:** YOLO labels are fractions of the picture, so drawing them needs each image's size. JetStream reads only the first few kilobytes of each file (and its EXIF orientation, so sideways phone pictures are shown upright). The viewer also reads the size of each image you open. If it can't, the viewer draws the labels on the preview, or on a blank, and says why.
 - **Report…** saves a one-page HTML report: the overview, problems found, the latest model evaluation and the versions saved.
 
 ## Browse
