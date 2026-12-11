@@ -5,7 +5,12 @@
 //!    `survey/images/train/a.jpg`); among objects with the same file name, the one sharing the
 //!    most trailing folders,
 //! 3. **basename**: the only object with that file name,
-//! 4. **stem**: the file name without its extension (YOLO, `.JPG` vs `.jpg`, converted images).
+//! 4. **stem**: the file name without its extension (YOLO, `.JPG` vs `.jpg`, converted images);
+//!    a numbered name also matches the same number written with leading zeros (`123` and
+//!    `000000000123.jpg`, as COCO names its images).
+//!
+//! Several images equally good are told apart by where the label file is: the image nearest to
+//! it in the bucket wins (`site1/annotations.json` takes `site1/IMG_0001.JPG`).
 //!
 //! Several equally good candidates make the record *ambiguous*: it isn't guessed, and Issues
 //! lists the candidates. A record with a frame number that matches a video (or a YOLO label
@@ -54,6 +59,14 @@ pub struct SetJoin {
     pub duplicates: usize,
 }
 
+/// A label record that matched no image, and the image whose name is closest.
+#[derive(Debug, Clone, Serialize)]
+pub struct Unmatched {
+    pub set: usize,
+    pub record: String,
+    pub nearest: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Ambiguous {
     pub set: usize,
@@ -70,9 +83,14 @@ pub struct JoinReport {
     pub unlabeled: usize,
     /// Up to 2,000 ambiguous records with their candidates.
     pub ambiguous: Vec<Ambiguous>,
+    /// A few records per set that matched no image, with the closest name in storage.
+    pub unmatched: Vec<Unmatched>,
+    /// A few image paths from storage, to compare with the label files' names.
+    pub examples: Vec<String>,
 }
 
 const AMBIGUOUS_KEPT: usize = 2000;
+const UNMATCHED_KEPT: usize = 8;
 
 #[derive(Debug, PartialEq)]
 enum Hit {
@@ -89,8 +107,23 @@ struct Index {
     by_path: HashMap<String, u32>,
     by_base: HashMap<String, Vec<u32>>,
     by_stem: HashMap<String, Vec<u32>>,
+    /// Numbered file names by their number without leading zeros ("000123.jpg" as "123").
+    by_number: HashMap<String, Vec<u32>>,
     videos_by_stem: HashMap<String, Vec<u32>>,
     ignore_case: bool,
+}
+
+/// A file name that is only a number, without leading zeros.
+fn number_key(stem: &str) -> Option<String> {
+    (!stem.is_empty() && stem.len() <= 20 && stem.bytes().all(|b| b.is_ascii_digit())).then(|| {
+        let t = stem.trim_start_matches('0');
+        if t.is_empty() { "0".to_string() } else { t.to_string() }
+    })
+}
+
+/// How many folders two paths share from the start.
+fn shared_head(a: &str, b: &str) -> usize {
+    a.split('/').zip(b.split('/')).take_while(|(x, y)| x == y).count()
 }
 
 /// How many path segments two paths share at their ends.
@@ -101,13 +134,16 @@ fn shared_tail(a: &str, b: &str) -> usize {
 impl Index {
     fn new(objects: &[Obj], ignore_case: bool) -> Self {
         let norm = |s: &str| if ignore_case { s.to_lowercase() } else { s.to_string() };
-        let mut index = Index { paths: Vec::with_capacity(objects.len()), by_path: HashMap::new(), by_base: HashMap::new(), by_stem: HashMap::new(), videos_by_stem: HashMap::new(), ignore_case };
+        let mut index = Index { paths: Vec::with_capacity(objects.len()), by_path: HashMap::new(), by_base: HashMap::new(), by_stem: HashMap::new(), by_number: HashMap::new(), videos_by_stem: HashMap::new(), ignore_case };
         for (i, o) in objects.iter().enumerate() {
             let p = norm(&o.path);
             index.by_path.insert(p.clone(), i as u32);
             index.by_path.insert(norm(&o.uri()), i as u32);
             index.by_base.entry(basename(&p).to_string()).or_default().push(i as u32);
             index.by_stem.entry(stem(&p).to_string()).or_default().push(i as u32);
+            if let Some(n) = number_key(stem(&p)) {
+                index.by_number.entry(n).or_default().push(i as u32);
+            }
             if is_video_name(&p) {
                 index.videos_by_stem.entry(stem(&p).to_string()).or_default().push(i as u32);
             }
@@ -150,27 +186,68 @@ impl Index {
         Some(if best.len() == 1 { Ok(best[0]) } else { Err(best) })
     }
 
-    fn find(&self, path: &str, yolo: bool) -> Hit {
+    /// Of equally good candidates, the one nearest the label file (most folders in common).
+    fn nearest(&self, all: Vec<u32>, near: Option<&str>) -> Result<u32, Vec<u32>> {
+        let Some(near) = near.map(|n| self.norm(n)).filter(|n| !n.is_empty()) else { return Err(all) };
+        let scored: Vec<(usize, u32)> = all.iter().map(|&c| (shared_head(&self.paths[c as usize], &near), c)).collect();
+        let top = scored.iter().map(|(s, _)| *s).max().unwrap_or(0);
+        let best: Vec<u32> = scored.iter().filter(|(s, _)| *s == top).map(|(_, c)| *c).collect();
+        if top > 0 && best.len() == 1 {
+            Ok(best[0])
+        } else {
+            Err(all)
+        }
+    }
+
+    /// `near`: the folder of the label file in the images' bucket, to tell equal names apart.
+    fn find(&self, path: &str, yolo: bool, near: Option<&str>) -> Hit {
         let p = self.norm(path);
         if !yolo {
             if let Some(&i) = self.by_path.get(&p) {
                 return Hit::Exact(i);
             }
             if let Some(found) = self.by_base.get(basename(&p)).and_then(|c| self.best(&p, c, false)) {
-                return match found {
+                return match found.or_else(|all| self.nearest(all, near)) {
                     Ok(i) if self.paths[i as usize].ends_with(&format!("/{p}")) && p.contains('/') => Hit::Suffix(i),
                     Ok(i) => Hit::Basename(i),
                     Err(all) => Hit::Ambiguous(all),
                 };
             }
         }
-        // YOLO paths have no extension: match by stem (also catches .JPG vs .jpg).
-        let key = if yolo { basename(&p).to_string() } else { stem(&p).to_string() };
-        match self.by_stem.get(&key).map(|c| c.iter().copied().filter(|&i| !is_video_name(&self.paths[i as usize])).collect::<Vec<u32>>()).and_then(|c| self.best(&p, &c, true)) {
+        // YOLO paths have no extension: match by stem (also catches .JPG vs .jpg). A YOLO label
+        // named after the whole image name (a.jpg.txt) is the stem of that.
+        let key = if yolo {
+            let b = basename(&p);
+            if super::is_image_name(b) { stem(b).to_string() } else { b.to_string() }
+        } else {
+            stem(&p).to_string()
+        };
+        let stills = |c: &Vec<u32>| c.iter().copied().filter(|&i| !is_video_name(&self.paths[i as usize])).collect::<Vec<u32>>();
+        let mut found = self.by_stem.get(&key).map(stills).filter(|c| !c.is_empty());
+        if found.is_none() {
+            found = number_key(&key).and_then(|n| self.by_number.get(&n)).map(stills).filter(|c| !c.is_empty());
+        }
+        match found.and_then(|c| self.best(&p, &c, true)).map(|f| f.or_else(|all| self.nearest(all, near))) {
             Some(Ok(i)) => Hit::Stem(i),
             Some(Err(all)) => Hit::Ambiguous(all),
             None => Hit::None,
         }
+    }
+
+    /// The object whose name is closest to `path` (same start and end of the file name).
+    fn closest(&self, path: &str) -> Option<u32> {
+        let want = self.norm(stem(path));
+        if want.is_empty() {
+            return None;
+        }
+        let score = |p: &str| {
+            let s = stem(p);
+            let head = want.bytes().zip(s.bytes()).take_while(|(a, b)| a == b).count();
+            let tail = want.bytes().rev().zip(s.bytes().rev()).take_while(|(a, b)| a == b).count();
+            (head + tail).min(want.len().max(s.len()))
+        };
+        let (best, at) = self.paths.iter().enumerate().map(|(i, p)| (score(p), i)).max_by_key(|(s, i)| (*s, std::cmp::Reverse(*i)))?;
+        (best >= 3.min(want.len())).then_some(at as u32)
     }
 
     /// A video whose name (without extension) is `video_stem`.
@@ -183,9 +260,19 @@ impl Index {
 /// Record path as a bucket path: gs://bucket/ and leading ./ or / removed, the strip prefix taken
 /// off, backslashes turned around.
 fn clean(name: &str, opts: &JoinOptions) -> String {
-    let mut p = name.replace('\\', "/");
+    let mut p = name.trim().replace('\\', "/");
+    if let Some(uri) = super::load::gs_uri(&p) {
+        p = uri;
+    }
     if let Some(rest) = p.strip_prefix("gs://") {
         p = rest.split_once('/').map(|(_, path)| path.to_string()).unwrap_or_default();
+    } else if let Some(rest) = p.strip_prefix("file://") {
+        p = rest.to_string();
+    } else if let Some(rest) = p.strip_prefix("https://").or_else(|| p.strip_prefix("http://")) {
+        // A web address: its path.
+        let path = rest.split_once('/').map(|(_, path)| path).unwrap_or_default();
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        p = percent_encoding::percent_decode_str(path).decode_utf8_lossy().to_string();
     }
     let strip = opts.strip_prefix.trim().replace('\\', "/");
     if !strip.is_empty() {
@@ -226,15 +313,19 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
     let has_gt = sets.iter().any(|s| s.role == Role::GroundTruth);
     let root = bucket_of(opts.root.trim()).map(|(b, p)| (b.to_string(), p.trim_end_matches('/').to_string()));
 
+    let first_bucket = images.iter().find_map(|i| i.object.as_ref().map(|o| o.bucket.clone()));
     for (si, set) in sets.iter_mut().enumerate() {
         let yolo = set.format == Format::Yolo;
+        // The label file's folder, when it's in the images' bucket.
+        let near = bucket_of(set.source.trim()).filter(|(b, _)| Some(*b) == first_bucket.as_deref()).map(|(_, p)| if p.ends_with('/') { p.to_string() } else { p.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default() });
+        let mut unmatched_kept = 0;
         let mut stats = SetJoin { name: set.name.clone(), records: set.records.len(), ..Default::default() };
         let mut seen = vec![false; images.len()];
         let videos: HashMap<super::Id, (String, Option<f64>)> = set.videos.iter().map(|(id, n, fps)| (id.clone(), (n.clone(), *fps))).collect();
         for rec in set.records.iter_mut() {
             let path = clean(&rec.file_name, opts);
             let lookup = if yolo { super::yolo::image_path_for(&path) } else { path.clone() };
-            let mut hit = if labels_only { Hit::None } else { index.find(&lookup, yolo) };
+            let mut hit = if labels_only { Hit::None } else { index.find(&lookup, yolo, near.as_deref()) };
             // A frame of a video: by frame number on a record naming the video, or `<video>_<n>`.
             let mut frame: Option<(u32, u32)> = None;
             if !labels_only {
@@ -246,7 +337,7 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
                         // kwcoco: the record's video, by name, at its frame index.
                         let named = rec.video_id.as_ref().and_then(|v| videos.get(v)).filter(|(name, _)| !name.is_empty()).zip(rec.frame_index);
                         if let Some(((vname, _), n)) = named {
-                            match index.find(&clean(vname, opts), false) {
+                            match index.find(&clean(vname, opts), false, near.as_deref()) {
                                 Hit::Exact(v) | Hit::Suffix(v) | Hit::Basename(v) | Hit::Stem(v) if is_video_name(&index.paths[v as usize]) => frame = Some((v, n)),
                                 _ => {}
                             }
@@ -305,7 +396,8 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
                     Hit::None => {
                         // Labels only: resolve against the record's own gs:// URI or the root.
                         let obj = if labels_only {
-                            if let Some((b, p)) = bucket_of(&rec.file_name) {
+                            let named = super::load::gs_uri(&rec.file_name);
+                            if let Some((b, p)) = named.as_deref().and_then(bucket_of) {
                                 Some(Obj { bucket: b.to_string(), path: p.to_string(), ..Default::default() })
                             } else {
                                 root.as_ref().map(|(b, p)| Obj { bucket: b.clone(), path: if p.is_empty() { lookup.clone() } else { format!("{p}/{lookup}") }, ..Default::default() })
@@ -315,6 +407,10 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
                         };
                         if obj.is_none() {
                             stats.missing += 1;
+                            if unmatched_kept < UNMATCHED_KEPT {
+                                unmatched_kept += 1;
+                                report.unmatched.push(Unmatched { set: si, record: rec.file_name.clone(), nearest: if labels_only { None } else { index.closest(&lookup).and_then(|i| images[i as usize].object.as_ref()).map(Obj::uri) } });
+                            }
                         } else {
                             stats.exact += 1;
                         }
@@ -366,6 +462,7 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
     for (parent, f) in fps {
         images[parent as usize].fps.get_or_insert(f);
     }
+    report.examples = images.iter().filter_map(|i| i.object.as_ref().filter(|o| o.verified)).take(5).map(|o| o.uri()).collect();
     report.unlabeled = images.iter().zip(&labeled).filter(|(img, l)| !**l && img.kind == ImageKind::Still && img.object.as_ref().is_some_and(|o| o.verified)).count();
     (images, report)
 }
@@ -450,6 +547,41 @@ mod tests {
         let o = images[sets[0].records[0].image as usize].object.as_ref().unwrap();
         assert_eq!((o.bucket.as_str(), o.path.as_str(), o.verified), ("b", "data/a.jpg", false));
         assert_eq!(images[sets[0].records[1].image as usize].object.as_ref().unwrap().bucket, "other");
+    }
+
+    #[test]
+    fn numbers_web_addresses_and_nearest() {
+        let objects = vec![
+            obj("site1/IMG_0001.JPG"),
+            obj("site2/IMG_0001.JPG"),
+            obj("coco/val2017/000000000139.jpg"),
+            obj("photos/a b.jpg"),
+            obj("ds/images/x.jpg"),
+        ];
+        // COCO numbers its images; names can be web addresses; the label file's folder settles ties.
+        let mut sets = vec![set_with(Format::Coco, &["139", "https://storage.googleapis.com/b/photos/a%20b.jpg", "IMG_0001.JPG", "IMG_0002.JPG"])];
+        sets[0].source = "gs://b/site2/annotations.json".into();
+        let (images, report) = join(objects.clone(), &HashMap::new(), &mut sets, &JoinOptions::default());
+        let key = |sets: &[LabelSet], i: usize| images[sets[0].records[i].image as usize].key.clone();
+        assert_eq!(key(&sets, 0), "coco/val2017/000000000139.jpg");
+        assert_eq!(key(&sets, 1), "photos/a b.jpg");
+        assert_eq!(key(&sets, 2), "site2/IMG_0001.JPG");
+        let r = &report.sets[0];
+        assert_eq!((r.missing, r.ambiguous), (1, 0));
+        // What didn't match says what it might have meant, and storage shows what it holds.
+        assert_eq!(report.unmatched.len(), 1);
+        assert_eq!(report.unmatched[0].record, "IMG_0002.JPG");
+        assert_eq!(report.unmatched[0].nearest.as_deref(), Some("gs://b/site1/IMG_0001.JPG"));
+        assert_eq!(report.examples.len(), 5);
+        assert_eq!(report.examples[0], "gs://b/site1/IMG_0001.JPG");
+        // Without the label file's folder, the two IMG_0001.JPG are a tie.
+        let mut sets = vec![set_with(Format::Coco, &["IMG_0001.JPG"])];
+        let (_, report) = join(objects.clone(), &HashMap::new(), &mut sets, &JoinOptions::default());
+        assert_eq!(report.sets[0].ambiguous, 1);
+        // YOLO labels named after the whole image name.
+        let mut sets = vec![set_with(Format::Yolo, &["ds/labels/x.jpg.txt"])];
+        let (images, _) = join(objects, &HashMap::new(), &mut sets, &JoinOptions::default());
+        assert_eq!(images[sets[0].records[0].image as usize].key, "ds/images/x.jpg");
     }
 
     #[test]

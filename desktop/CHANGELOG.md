@@ -19,6 +19,10 @@ the next version are kept by the release bump; otherwise it adds them from commi
     - A short list is looked up file by file; a long one is found by listing only the folders it uses.
     - A folder that can't be listed doesn't stop the review.
 - **YOLO datasets:** a `labels/` folder or `data.yaml` is read on its own, without `train.txt` lists. Without an image folder, the images are found above `labels/`. The viewer reads each picture's size itself, so labels show without waiting for the full-size picture, and it says why when that picture doesn't load.
+- **Predictions without a COCO file:** a model's boxes can name their images (`file_name`, `image`, `path`), with boxes as `bbox`, corners or `xmin`…`ymax`, grouped per image or keyed by image name, in JSON or JSON lines. COCO results with no COCO file are matched by image number.
+- **Better name matching:** numbered names match with or without leading zeros (`12` and `000000000012.jpg`), ties go to the image nearest the label file, and Cloud Storage links and web addresses work as names.
+- **Says why it didn't open:** the Sources sheet stays open while a review opens, with its progress and a Stop button. If it fails, the reason is shown there and the sources are kept for another try. A bug inside JetStream is reported as such and written to `desktop-crash.log` in the data folder, instead of the open never finishing.
+- **Says why names didn't match:** when most labels find no image, the Overview starts with names from the label files next to the closest names in storage, examples of what storage holds, and what to change.
 - **Startup errors:** when the bundled server can't start, the startup screen says why (not just "Failed to execute script") and has a **Copy the details** button; the details are also saved to `server-crash.log` in the data folder.
 
 ## 0.2.12

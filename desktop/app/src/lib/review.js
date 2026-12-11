@@ -215,7 +215,7 @@ export const STATUS = {
 export const FORMAT_NAMES = {
   coco: 'COCO',
   kwcoco: 'kwcoco',
-  coco_results: 'COCO results',
+  coco_results: 'Predictions (COCO results, boxes per file)',
   yolo: 'YOLO',
   oasis: 'Image catalog',
   sites: 'Site table',

@@ -39,7 +39,7 @@ const RESULTS: &str = r#"[
 fn open() -> Review {
     let mut review = Review::default();
     let gt = coco::read(KWCOCO.as_bytes(), "gt", Role::GroundTruth, "gs://b/labels/survey.kwcoco.json", &mut review).unwrap();
-    let preds = coco::read_results(RESULTS.as_bytes(), "model", "results.json", &gt, &mut review).unwrap();
+    let preds = coco::read_results(RESULTS.as_bytes(), "model", "results.json", Some(&gt), &mut review).unwrap();
     let mut sets = vec![gt, preds];
     let objects = vec![obj("survey/a.jpg"), obj("survey/b.jpg"), obj("survey/c.jpg"), obj("videos/clip.mp4")];
     let (images, report) = join::join(objects, &HashMap::new(), &mut sets, &JoinOptions::default());
@@ -230,4 +230,84 @@ fn sites_link_by_record_field() {
     assert_eq!(s1.top[0].1, 1);
     assert_eq!(m.points, vec![(21.3, -157.8, a)]);
     assert_eq!(m.unplaced, 4); // b, c, the video and the missing record
+}
+
+#[test]
+fn predictions_that_name_their_images() {
+    let cat = |review: &Review, set: &LabelSet, i: usize| review.categories[set.anns[i].category as usize].name.clone();
+    // A flat list naming each image, no COCO file with it.
+    let mut review = Review::default();
+    let flat = br#"[
+      {"file_name": "gs://b/survey/a.jpg", "bbox": [10, 10, 20, 10], "score": 0.9, "label": "fish"},
+      {"file_name": "survey/b.jpg", "box": [50, 20, 60, 30], "confidence": 0.4, "class_name": "coral"},
+      {"image": "c.jpg", "xmin": 1, "ymin": 2, "xmax": 11, "ymax": 12, "conf": 0.2, "class": "fish"}
+    ]"#;
+    let preds = coco::read_results(flat, "model", "preds.json", None, &mut review).unwrap();
+    assert_eq!((preds.records.len(), preds.anns.len(), preds.units), (3, 3, Units::Pixels));
+    assert_eq!(preds.anns[1].bbox, Some([50.0, 20.0, 10.0, 10.0]));
+    assert_eq!(preds.anns[2].bbox, Some([1.0, 2.0, 10.0, 10.0]));
+    assert_eq!((cat(&review, &preds, 0), cat(&review, &preds, 1), cat(&review, &preds, 2)), ("fish".into(), "coral".into(), "fish".into()));
+    assert_eq!(preds.anns[0].score(), Some(0.9));
+    let mut sets = vec![preds];
+    let (images, report) = join::join(vec![obj("survey/a.jpg"), obj("survey/b.jpg"), obj("survey/c.jpg")], &HashMap::new(), &mut sets, &JoinOptions::default());
+    assert_eq!(report.sets[0].missing, 0, "{:?}", report.sets[0]);
+    assert_eq!(images[sets[0].records[2].image as usize].key, "survey/c.jpg");
+
+    // Written back as they came: by image name and class name, an edited box as bbox.
+    let mut review = Review::default();
+    let preds = coco::read_results(flat, "model", "preds.json", None, &mut review).unwrap();
+    let mut sets = vec![preds];
+    let (images, report) = join::join(vec![obj("survey/a.jpg"), obj("survey/b.jpg"), obj("survey/c.jpg")], &HashMap::new(), &mut sets, &JoinOptions::default());
+    review.images = images;
+    review.sets = sets;
+    review.join = report;
+    review.reindex();
+    let out = coco::write(&review, 0, Format::CocoResults, &WriteOptions::default()).unwrap();
+    let rows = out.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["file_name"], json!("gs://b/survey/a.jpg"));
+    assert_eq!(rows[0]["category_name"], json!("fish"));
+    assert!(rows[0].get("image_id").is_none() && rows[0].get("label").is_none(), "{}", rows[0]);
+    assert_eq!(rows[2]["image"], json!("c.jpg"));
+    assert_eq!(rows[2]["bbox"], json!([1.0, 2.0, 10.0, 10.0]));
+    assert!(rows[2].get("xmin").is_none(), "{}", rows[2]);
+    let again = coco::read_results(serde_json::to_vec(&out).unwrap().as_slice(), "again", "again.json", None, &mut review).unwrap();
+    assert_eq!((again.records.len(), again.anns.len()), (3, 3));
+
+    // Grouped per image, boxes as fractions, classes by number.
+    let mut review = Review::default();
+    let grouped = br#"{"predictions": [{"path": "a.jpg", "detections": [{"bbox": [0.1, 0.2, 0.3, 0.4], "score": 0.5, "class_id": 2}]}]}"#;
+    let preds = coco::read_results(grouped, "model", "preds.json", None, &mut review).unwrap();
+    assert_eq!((preds.anns.len(), preds.units), (1, Units::Normalized));
+    assert_eq!(cat(&review, &preds, 0), "class 2");
+
+    // One image per key, torchvision's parallel lists, JSON lines.
+    let mut review = Review::default();
+    let keyed = br#"{"a.jpg": [{"x": 1, "y": 2, "width": 3, "height": 4, "label": "fish"}], "b.jpg": {"boxes": [[0, 0, 5, 5], [1, 1, 2, 2]], "scores": [0.9, 0.1], "labels": [1, 1]}}"#;
+    let preds = coco::read_results(keyed, "model", "preds.json", None, &mut review).unwrap();
+    assert_eq!((preds.records.len(), preds.anns.len()), (2, 3));
+    assert_eq!(preds.anns[0].bbox, Some([1.0, 2.0, 3.0, 4.0]));
+    assert_eq!(preds.anns[2].score(), Some(0.1));
+    let lines = b"{\"file_name\": \"a.jpg\", \"bbox\": [1, 2, 3, 4], \"score\": 0.4, \"category\": \"fish\"}\n{\"file_name\": \"b.jpg\", \"bbox\": [1, 2, 3, 4], \"score\": 0.3, \"category\": \"fish\"}\n";
+    let preds = coco::read_results(lines, "model", "preds.jsonl", None, &mut review).unwrap();
+    assert_eq!(preds.anns.len(), 2);
+
+    // COCO results whose ids aren't the COCO file's: matched by name instead, with a warning.
+    let mut review = Review::default();
+    let gt = coco::read(KWCOCO.as_bytes(), "gt", Role::GroundTruth, "gt.json", &mut review).unwrap();
+    let off = br#"[{"image_id": 501, "file_name": "survey/a.jpg", "category_id": 1, "bbox": [1, 1, 2, 2], "score": 0.7}]"#;
+    let preds = coco::read_results(off, "model", "preds.json", Some(&gt), &mut review).unwrap();
+    assert_eq!(preds.records[0].file_name, "survey/a.jpg");
+    assert_eq!(cat(&review, &preds, 0), "fish");
+    assert!(preds.warnings.iter().any(|w| w.contains("by file name")), "{:?}", preds.warnings);
+    // Only numbers and nothing to look them up in: matched by number.
+    let numbered = br#"[{"image_id": 139, "category_id": 1, "bbox": [1, 1, 2, 2], "score": 0.7}]"#;
+    let preds = coco::read_results(numbered, "model", "preds.json", None, &mut review).unwrap();
+    assert!(preds.warnings.iter().any(|w| w.contains("by number")), "{:?}", preds.warnings);
+    let mut sets = vec![preds];
+    let (images, _) = join::join(vec![obj("val2017/000000000139.jpg")], &HashMap::new(), &mut sets, &JoinOptions::default());
+    assert_eq!(images[sets[0].records[0].image as usize].key, "val2017/000000000139.jpg");
+    // Nothing that looks like boxes.
+    let err = coco::read_results(br#"[{"name": "x"}]"#, "model", "p.json", None, &mut review).unwrap_err();
+    assert!(err.to_string().contains("No predictions"), "{err}");
 }

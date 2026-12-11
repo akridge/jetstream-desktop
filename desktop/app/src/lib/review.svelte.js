@@ -50,11 +50,16 @@ class ReviewSession {
     }
   }
 
-  /** Open new sources (`spec`) or a saved review (`id`). */
-  async open({ spec = null, id = null, catalogOp = null } = {}) {
+  /**
+   * Open new sources (`spec`) or a saved review (`id`). Resolves to { ok, error, stopped }.
+   * `quiet`: the caller shows the error (the Sources sheet, which stays open to fix them) and
+   * keeps a Catalogs listing it handed over until it's done with it.
+   */
+  async open({ spec = null, id = null, catalogOp = null, quiet = false } = {}) {
     const opId = newOpId();
-    this.opening = { opId, name: spec?.name || this.list.find((r) => r.id === id)?.name || 'review', tick: null };
+    this.opening = { opId, name: spec?.name || this.list.find((r) => r.id === id)?.name || 'review', tick: null, stopped: false };
     this.error = '';
+    let ok = false;
     try {
       const opened = await reviewOpen(opId, { spec, id, catalogOp }, (tick) => {
         if (this.opening?.opId === opId) this.opening = { ...this.opening, tick };
@@ -73,18 +78,25 @@ class ReviewSession {
       app.savePrefs({ review_last: opened.info.id });
       if (opened.replay_failed?.length) app.toast(`${opened.replay_failed.length} earlier ${opened.replay_failed.length === 1 ? "correction doesn't" : "corrections don't"} apply to the files any more (they changed). See Versions › History.`, 'warning', { timeout: 10000 });
       this.refreshList();
-      return true;
+      ok = true;
+      return { ok };
     } catch (err) {
-      if (!/stopped/.test(message(err))) this.error = message(err);
-      return false;
+      // Stopped on purpose: nothing to explain.
+      const stopped = this.opening?.opId === opId && this.opening.stopped;
+      const error = stopped ? '' : message(err) || "The review couldn't be opened.";
+      if (!quiet) this.error = error;
+      this.refreshList();
+      return { ok: false, error, stopped };
     } finally {
-      if (catalogOp) catalogDiscard(catalogOp);
+      if (catalogOp && (ok || !quiet)) catalogDiscard(catalogOp);
       if (this.opening?.opId === opId) this.opening = null;
     }
   }
 
   stopOpening() {
-    if (this.opening) cancelCloudOp(this.opening.opId);
+    if (!this.opening) return;
+    this.opening = { ...this.opening, stopped: true };
+    cancelCloudOp(this.opening.opId);
   }
 
   close() {

@@ -13,10 +13,20 @@ Look through the images in a bucket with their labels, and a model's predictions
     - It can also be a text or CSV file with `gs://` paths. Links copied from the Cloud console or `storage.googleapis.com` work too.
     - A list file typed where the folder goes is read as a list. Adding one under **Files…** makes it the images.
     - With **Named by the labels**, the images are looked for next to the label files: the dataset folder above `labels/` for YOLO, and the folder above `annotations/` for COCO.
-- **Labels and predictions:** COCO, kwcoco (including videos and their frames), COCO results, and YOLO (boxes, outlines, rotated boxes and keypoints, with `data.yaml` or `classes.txt`). Each file is either **Ground truth** or **Predictions**; add as many as you like. Files can be on your computer or in a bucket. **Find label files here** looks in the images' folder for you; it pairs a YOLO `labels/` folder with the `data.yaml` next to it. A YOLO set can be the `labels/` folder or the `data.yaml` itself. In a dataset folder, only the `.txt` files under `labels/` are read, not lists such as `train.txt`.
+- **Labels and predictions:** COCO, kwcoco (including videos and their frames), a model's predictions, and YOLO (boxes, outlines, rotated boxes and keypoints, with `data.yaml` or `classes.txt`). Each file is either **Ground truth** or **Predictions**; add as many as you like. Files can be on your computer or in a bucket. **Find label files here** looks in the images' folder for you; it pairs a YOLO `labels/` folder with the `data.yaml` next to it. A YOLO set can be the `labels/` folder or the `data.yaml` itself. In a dataset folder, only the `.txt` files under `labels/` are read, not lists such as `train.txt`.
 - **Sites (optional):** a CSV or JSON table of sites with latitude and longitude. Images are matched to sites by their catalog group, a folder in their path, part of the file name, a pattern, or a site field in the labels.
 
-Images and labels are matched by name: the full path first, then the end of the path, then the file name, then the name without its extension. Overview › **How the files matched** shows how each label file matched, and which records matched nothing or more than one file. If the label files use paths from another computer (`/data/coco/images/…`), set **Remove from the start of label paths** under **Matching names**.
+Predictions don't need a COCO file with them. JetStream reads:
+
+- COCO results (`[{"image_id", "category_id", "bbox", "score"}, …]`): the image ids are looked up in the COCO or kwcoco file you add with them. Without one, or when most ids aren't in it, they're matched by image number (`12` matches `000000000012.jpg`).
+- A list of boxes that each name their image: `file_name`, `image`, `path` or `uri` with `bbox` (x, y, width, height), `box` or `xyxy` (corners), or `xmin`/`ymin`/`xmax`/`ymax`, and `score` or `confidence` and `label` or `class`.
+- One entry per image with its boxes (`{"file_name": …, "detections": [...]}`, also torchvision's `boxes`, `scores` and `labels` lists), `{"predictions": [...]}`, or `{"a.jpg": [boxes], …}`. JSON lines (`.jsonl`) work too.
+
+Boxes whose numbers are all between 0 and 1 are read as fractions of the picture. A version saved from predictions read by name keeps each image's name and the class name.
+
+Images and labels are matched by name: the full path first, then the end of the path, then the file name, then the name without its extension, then the image number. When several images match equally well, the one nearest the label file in the bucket is used (`site1/annotations.json` takes `site1/IMG_0001.JPG`). Names can be `gs://` paths, Cloud Storage links, or paths from another computer (`C:\data\…`).
+
+When opening fails, the Sources sheet stays open and says why, so you can change the sources and try again. When most labels don't find their image, the Overview starts with what went wrong: how many matched, a few names from the label files with the closest name in storage, a few image names from storage, and what to change. **How the files matched** shows how each label file matched, and which records matched nothing or more than one file. If the label files use paths from another computer (`/data/coco/images/…`), set **Remove from the start of label paths** under **Matching names**.
 
 Opening the same images and label files again continues the same review, with its changes.
 

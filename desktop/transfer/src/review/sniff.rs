@@ -21,6 +21,17 @@ fn has_gs(text: &str) -> bool {
 }
 
 const IMAGE_LIST: &str = "List of images (gs:// paths)";
+const PREDICTIONS: &str = "A model's predictions (boxes for named images)";
+
+/// Boxes, the way models write them.
+fn has_boxes(text: &str) -> bool {
+    ["bbox", "box", "boxes", "xyxy", "bbox_xyxy", "xmin", "x1"].iter().any(|k| has(text, k))
+}
+
+/// Something that ties a box to an image or says how sure the model is.
+fn names_images(text: &str) -> bool {
+    ["file_name", "filename", "image", "image_name", "image_path", "img_path", "path", "uri", "url", "score", "confidence", "conf", "detections", "predictions"].iter().any(|k| has(text, k))
+}
 
 pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
     let lower = name.to_ascii_lowercase();
@@ -57,6 +68,8 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
         Some('[') => {
             if has(text, "image_id") {
                 out(Format::CocoResults, "COCO results (a model's predictions)")
+            } else if has_boxes(text) && names_images(text) {
+                out(Format::CocoResults, PREDICTIONS)
             } else if has_gs(text) {
                 out(Format::Oasis, IMAGE_LIST)
             } else if text.to_ascii_lowercase().contains("\"lat") {
@@ -74,6 +87,8 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
                 } else {
                     out(Format::Coco, "COCO labels")
                 }
+            } else if has_boxes(text) && names_images(text) {
+                out(Format::CocoResults, PREDICTIONS)
             } else if has(text, "instances") || has(text, "instances_grouped") || has(text, "flat_instances") {
                 out(Format::Oasis, "Image catalog (OASIS JSON)")
             } else if has(text, "sites") {
@@ -122,5 +137,11 @@ mod tests {
         assert_eq!(sniff("list.csv", b"path,site\ngs://b/a.jpg,A\n").format, Format::Oasis);
         assert_eq!(sniff("list.jsonl", b"{\"path\": \"gs://b/a.jpg\"}\n").format, Format::Oasis);
         assert_eq!(sniff("coco.json", br#"{"images":[{"id":1,"file_name":"gs://b/a.jpg"}],"annotations":[]}"#).format, Format::Coco);
+        // Predictions that name their images, however they're laid out.
+        assert_eq!(sniff("p.json", br#"[{"file_name": "gs://b/a.jpg", "bbox": [1,2,3,4], "score": 0.9, "label": "fish"}]"#).format, Format::CocoResults);
+        assert_eq!(sniff("p.json", br#"[{"image": "a.jpg", "detections": [{"box": [1,2,3,4], "class": "fish"}]}]"#).format, Format::CocoResults);
+        assert_eq!(sniff("p.json", br#"{"a.jpg": [{"xmin": 1, "ymin": 2, "xmax": 3, "ymax": 4, "confidence": 0.5}]}"#).format, Format::CocoResults);
+        assert_eq!(sniff("p.json", br#"{"predictions": [{"path": "a.jpg", "boxes": [[1,2,3,4]], "scores": [0.5]}]}"#).format, Format::CocoResults);
+        assert_eq!(sniff("p.jsonl", b"{\"file_name\": \"a.jpg\", \"bbox\": [1,2,3,4], \"score\": 0.4}\n").format, Format::CocoResults);
     }
 }

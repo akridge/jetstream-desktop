@@ -10,7 +10,9 @@
   import Trash from '@lucide/svelte/icons/trash-2';
   import MapPin from '@lucide/svelte/icons/map-pin';
   import { untrack } from 'svelte';
+  import Square from '@lucide/svelte/icons/square';
   import Sheet from '../Sheet.svelte';
+  import ProgressBar from '../ProgressBar.svelte';
   import { session } from '../../lib/review.svelte.js';
   import { catalogDiscard, pickLabelFiles, reviewDiscover, reviewSniff } from '../../lib/platform.js';
   import { FORMAT_NAMES, setFromPath, splitGs, toGs } from '../../lib/review.js';
@@ -149,24 +151,40 @@
     if (sets.some((s) => !s.format)) return 'Choose the format of each label file.';
     if (sets.some((s) => !s.name.trim())) return 'Name each label set.';
     if (new Set(sets.map((s) => s.name.trim())).size !== sets.length) return 'Give each label set a different name.';
-    if (sets.some((s) => s.format === 'coco_results') && !sets.some((s) => s.format === 'coco' || s.format === 'kwcoco') && kind === 'none') return 'COCO results name images by id: add the COCO or kwcoco file they belong to.';
     return '';
   });
 
+  /** Opening: the sheet stays up with its progress, and with the reason if it fails. */
+  let busy = $state(false);
+  const STAGES = { 1: 'Listing the images', 2: 'Reading the label files', 3: 'Matching names to images' };
+  let tick = $derived(busy ? session.opening?.tick : null);
+  let fraction = $derived(tick?.total ? tick.done / tick.total : null);
+  const count = (v) => Number(v || 0).toLocaleString();
+
   async function submit() {
-    if (problem) return;
+    if (problem || busy) return;
     error = '';
-    const s = spec();
-    // A Catalogs listing not used is let go (session.open lets go of one it used).
-    if (catalogOp && kind !== 'listing') catalogDiscard(catalogOp);
-    onclose?.({ submitted: true });
-    await session.open({ spec: s, id, catalogOp: kind === 'listing' ? catalogOp : null });
+    busy = true;
+    const useListing = kind === 'listing';
+    let result;
+    try {
+      result = await session.open({ spec: spec(), id, catalogOp: useListing ? catalogOp : null, quiet: true });
+    } finally {
+      busy = false;
+    }
+    if (result.ok) {
+      // A Catalogs listing not used is let go (session.open lets go of one it used).
+      if (catalogOp && !useListing) catalogDiscard(catalogOp);
+      onclose?.({ submitted: true });
+    } else if (!result.stopped) {
+      error = result.error;
+    }
   }
 
   const ROLE_NAMES = { ground_truth: 'Ground truth', predictions: 'Predictions' };
 </script>
 
-<Sheet title={id ? 'Change sources' : 'New dataset review'} width={760} {onclose}>
+<Sheet title={id ? 'Change sources' : 'New dataset review'} width={760} locked={busy} {onclose}>
   {#snippet icon()}<ScanSearch size={20} />{/snippet}
 
   <div class="field">
@@ -272,7 +290,7 @@
                 {#if s.format === 'coco_results'}
                   <label class="small">Image ids from
                     <select class="input" bind:value={s.pair_with}>
-                      <option value={null}>The first COCO file</option>
+                      <option value={null}>The first COCO file, else by file name</option>
                       {#each sets as o, k (o.path)}{#if k !== i && (o.format === 'coco' || o.format === 'kwcoco')}<option value={k}>{o.name}</option>{/if}{/each}
                     </select>
                   </label>
@@ -290,7 +308,7 @@
         {/each}
       </div>
     {:else}
-      <p class="hint">Add a COCO, kwcoco, COCO results or YOLO file. Images are matched by name: full path, then the end of the path, then the file name.</p>
+      <p class="hint">Add COCO, kwcoco or YOLO labels, or a model's predictions (COCO results, or boxes listed with their image file names). Images are matched by name: full path, then the end of the path, then the file name, then the name without its extension or the image number.</p>
     {/if}
     <div class="row">
       <button class="btn sm" onclick={() => addFiles(false)}><FilePlus size={15} />Files…</button>
@@ -350,12 +368,26 @@
     {/if}
   </details>
 
-  {#if error}<p class="err">{error}</p>{/if}
+  {#if error}
+    <div class="failed" role="alert">
+      <strong>Couldn't open the review</strong>
+      <p class="why">{error}</p>
+      <p class="muted small">Change the sources above and try again.</p>
+    </div>
+  {/if}
 
   {#snippet footer()}
-    {#if problem}<span class="hint grow">{problem}</span>{:else}<span class="grow"></span>{/if}
-    <button class="btn ghost" onclick={() => onclose?.()}>Cancel</button>
-    <button class="btn primary" disabled={!!problem} onclick={submit}>{id ? 'Reopen' : 'Open review'}</button>
+    {#if busy}
+      <div class="progress grow" aria-live="polite">
+        <span class="small">{STAGES[tick?.stage] || 'Starting'}{tick?.done ? ` · ${count(tick.done)}${tick.total ? ` of ${count(tick.total)}` : ''}` : ''}…</span>
+        <ProgressBar value={fraction == null ? 0 : fraction * 100} indeterminate={fraction == null} />
+      </div>
+      <button class="btn" onclick={() => session.stopOpening()}><Square size={14} />Stop</button>
+    {:else}
+      {#if problem}<span class="hint grow">{problem}</span>{:else}<span class="grow"></span>{/if}
+      <button class="btn ghost" onclick={() => onclose?.()}>Cancel</button>
+      <button class="btn primary" disabled={!!problem} onclick={submit}>{error ? 'Try again' : id ? 'Reopen' : 'Open review'}</button>
+    {/if}
   {/snippet}
 </Sheet>
 
@@ -446,6 +478,25 @@
   }
   .err {
     color: var(--danger);
+  }
+  .failed {
+    margin-top: 16px;
+    padding: 10px 12px;
+    border: 1px solid var(--danger);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--danger) 8%, transparent);
+  }
+  .failed .why {
+    margin: 4px 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  .progress {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
   }
   details summary {
     cursor: pointer;

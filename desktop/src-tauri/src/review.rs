@@ -123,45 +123,63 @@ pub struct Opened {
 /// a Catalogs listing to use instead of listing the bucket again. Emits "cloud-op-progress"
 /// (stage 1 listing images, 2 reading labels, 3 matching).
 #[tauri::command]
-pub async fn review_open(
-    app: AppHandle,
-    core: tauri::State<'_, Core>,
-    reviews: tauri::State<'_, Reviews>,
-    op_id: String,
-    spec: Option<serde_json::Value>,
-    id: Option<String>,
-    catalog_op: Option<String>,
-) -> Result<Opened, String> {
+pub async fn review_open(app: AppHandle, op_id: String, spec: Option<serde_json::Value>, id: Option<String>, catalog_op: Option<String>) -> Result<Opened, String> {
+    // In a task of its own, so a bug that stops it comes back as a message rather than an
+    // answer that never arrives.
+    match tauri::async_runtime::spawn(open_review(app, op_id, spec, id, catalog_op)).await {
+        Ok(result) => result,
+        Err(e) => Err(crate::bug_message("opening the review", &e.to_string())),
+    }
+}
+
+async fn open_review(app: AppHandle, op_id: String, spec: Option<serde_json::Value>, id: Option<String>, catalog_op: Option<String>) -> Result<Opened, String> {
+    let core = app.state::<Core>();
+    let reviews = app.state::<Reviews>();
     let root = root();
+    let mut created = None;
     let store = match (&id, &spec) {
         (Some(id), _) => store::Store::open(&root, id).map_err(err)?,
         (None, Some(_)) => {
             let spec: load::ReviewSpec = serde_json::from_value(spec.clone().unwrap()).map_err(|e| format!("Invalid review sources: {e}"))?;
             match store::find(&root, &spec.fingerprint()) {
                 Some(found) => store::Store::open(&root, &found.id).map_err(err)?,
-                None => store::Store::create(&root, &spec.name, &serde_json::to_string(&spec).unwrap_or_default(), &spec.sources(), &spec.fingerprint()).map_err(err)?,
+                None => {
+                    let store = store::Store::create(&root, &spec.name, &serde_json::to_string(&spec).unwrap_or_default(), &spec.sources(), &spec.fingerprint()).map_err(err)?;
+                    created = Some(store.info().map_err(err)?.id);
+                    store
+                }
             }
         }
         (None, None) => return Err("Choose images and labels to review".into()),
+    };
+    // A new review that couldn't open isn't kept in the list.
+    let forget = |store: store::Store, e: String| -> String {
+        if let Some(id) = &created {
+            drop(store);
+            let _ = store::delete(&root, id);
+        }
+        e
     };
     let spec: load::ReviewSpec = match spec {
         Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid review sources: {e}"))?,
         None => serde_json::from_str(&store.spec().map_err(err)?).map_err(|e| format!("The saved sources can't be read: {e}"))?,
     };
     if spec.sets.is_empty() && matches!(spec.images, load::ImageSource::None) {
-        return Err("Choose images, labels, or both".into());
+        return Err(forget(store, "Choose images, labels, or both".into()));
     }
-    let listed = match catalog_op.as_deref() {
-        Some(op) => Some(catalog_listing(&core, op)?),
+    let listed = match catalog_op.as_deref().map(|op| catalog_listing(&core, op)) {
+        Some(Ok(listed)) => Some(listed),
+        Some(Err(e)) => return Err(forget(store, e)),
         None => None,
     };
     let gcs = client(&core);
     let cache = data_dir().join("cache").join("review");
     let spec_for_open = spec.clone();
-    let (mut opened, link) = track(&app, &core, &op_id, |progress| async move {
-        load::open(gcs.as_ref(), &spec_for_open, listed.as_deref(), &cache, &progress).await.map_err(err)
-    })
-    .await?;
+    let loaded = track(&app, &core, &op_id, |progress| async move { load::open(gcs.as_ref(), &spec_for_open, listed.as_deref(), &cache, &progress).await.map_err(err) }).await;
+    let (mut opened, link) = match loaded {
+        Ok(done) => done,
+        Err(e) => return Err(forget(store, e)),
+    };
     // Sizes read earlier, then the corrections.
     let probes = store.probes().map_err(err)?;
     if !probes.is_empty() {

@@ -44,6 +44,19 @@
   });
   let reviewedShare = $derived(o ? (o.states.reviewed + o.states.excluded) / Math.max(1, o.images) : 0);
 
+  /** Matching that went badly: label sets whose records mostly found no image, or no images at all. */
+  let poor = $derived.by(() => {
+    if (!o) return null;
+    const matched = (j) => j.exact + j.suffix + j.basename + j.stem + j.frames;
+    const sets = o.join.sets.map((j, i) => ({ ...j, i, matched: matched(j) })).filter((j) => j.records && j.matched < j.records / 2);
+    const noImages = !o.join.storage_images && !o.join.storage_videos && o.missing > 0;
+    if (!sets.length && !noImages) return null;
+    const unmatched = o.join.unmatched || [];
+    const sameName = unmatched.filter((u) => u.nearest && baseName(u.nearest).toLowerCase() === baseName(u.record).toLowerCase());
+    return { sets, noImages, unmatched, examples: o.join.examples || [], sameName: sameName.length > 0 };
+  });
+  const baseName = (p) => String(p).split(/[\\/]/).pop();
+
   function browse(patch) {
     session.query = { ...session.query, ...patch };
     ongo?.('browse');
@@ -89,6 +102,34 @@
 </script>
 
 {#if o}
+  {#if poor}
+    <div class="card matching" role="status">
+      <h3><TriangleAlert size={16} />{poor.noImages ? 'No images were found' : "Most labels didn't find their image"}</h3>
+      {#each poor.sets as j (j.i)}
+        <p>{j.name}: {n(j.matched)} of {plural(j.records, 'record')} matched an image{j.ambiguous ? `, ${n(j.ambiguous)} match several` : ''}.</p>
+      {/each}
+      {#if poor.unmatched.length}
+        <p class="small">The label files name images like this; the closest name in storage is on the right:</p>
+        <ul class="mono small">
+          {#each poor.unmatched.slice(0, 6) as u, i (i)}
+            <li><span class="truncate" title={u.record}>{u.record}</span><span class="muted">→ {u.nearest || 'nothing similar'}</span></li>
+          {/each}
+        </ul>
+      {/if}
+      {#if poor.examples.length}
+        <p class="small">Images in storage look like this:</p>
+        <ul class="mono small">{#each poor.examples.slice(0, 4) as e (e)}<li class="truncate" title={e}>{e}</li>{/each}</ul>
+      {/if}
+      <ul class="small tips">
+        {#if poor.noImages || !poor.examples.length}<li>No pictures were found where JetStream looked. In Sources, choose the bucket folder (or list of images) that holds them.</li>{/if}
+        {#if poor.sameName}<li>The names are the same file in another folder: check the image folder in Sources is the one these labels were made from, or set the folder the label paths are relative to (Sources › Matching names).</li>{/if}
+        {#if poor.unmatched.length && !poor.sameName}<li>Names are matched by path, then file name, then the name without its extension, then the image number (12 matches 000012.jpg). Images renamed since labelling can't be matched by name.</li>{/if}
+        {#if poor.sets.some((j) => j.ambiguous)}<li>Records that match several files: set “Remove from the start of label paths” so more of the path is compared.</li>{/if}
+      </ul>
+      <button class="btn sm" onclick={() => (session.sources = { spec: session.opened.spec, id: session.id })}>Change sources…</button>
+    </div>
+  {/if}
+
   <div class="kpis">
     <div class="kpi card">
       <Images size={18} />
@@ -443,6 +484,35 @@
   }
   .grow {
     flex: 1;
+  }
+  .matching {
+    padding: 12px 14px;
+    margin-bottom: 14px;
+    border-color: var(--warning);
+    background: var(--warning-soft);
+  }
+  .matching h3 {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 6px;
+    font-size: 15px;
+  }
+  .matching p {
+    margin: 4px 0;
+  }
+  .matching ul {
+    margin: 4px 0 8px;
+    padding-left: 18px;
+  }
+  .matching li {
+    display: flex;
+    gap: 8px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .matching ul.tips li {
+    display: list-item;
   }
   .warnings,
   .note {

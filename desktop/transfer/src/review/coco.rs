@@ -262,15 +262,307 @@ fn add_anns(set: &mut LabelSet, anns: Vec<RawAnn>, rec_by_id: &std::collections:
     }
 }
 
-/// Read COCO results (a list of predictions) against `paired`, the set holding the images.
-pub fn read_results(bytes: &[u8], name: &str, source: &str, paired: &LabelSet, review: &mut Review) -> Result<LabelSet> {
-    let raw: Vec<RawAnn> = serde_json::from_slice(bytes).with_context(|| format!("{name} isn't a COCO results file (a list of predictions)"))?;
+// ----- predictions -----
+
+/// Keys that name a prediction's image file.
+const IMAGE_KEYS: &[&str] = &["file_name", "filename", "file", "image", "image_name", "image_file", "image_path", "img", "img_path", "path", "uri", "url", "image_url"];
+/// Keys holding one image's boxes.
+const BOX_LIST_KEYS: &[&str] = &["detections", "predictions", "annotations", "objects", "boxes", "results", "instances", "shapes", "labels"];
+/// Keys naming a box's class (a name, or a number when there are no names).
+const CLASS_KEYS: &[&str] = &["category_name", "category", "label", "class_name", "name", "class", "cls", "label_id", "class_id"];
+const SCORE_KEYS: &[&str] = &["score", "confidence", "conf", "probability", "prob"];
+const BOX_KEYS: &[&str] = &["bbox", "box", "xyxy", "bbox_xyxy", "box_xyxy", "xywh", "rect", "segmentation", "polygon", "points"];
+
+/// One prediction as read: the image it names (by id, by name) and its fields.
+struct Pred {
+    image_id: Option<Id>,
+    image: Option<String>,
+    fields: Map<String, Value>,
+}
+
+fn id_of(v: Option<&Value>) -> Option<Id> {
+    match v? {
+        Value::Number(n) => n.as_i64().map(Id::Int),
+        Value::String(s) if !s.trim().is_empty() => Some(Id::Text(s.trim().to_string())),
+        _ => None,
+    }
+}
+
+fn image_name_in(m: &Map<String, Value>) -> Option<String> {
+    IMAGE_KEYS.iter().find_map(|k| match m.get(*k)? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Object(inner) => image_name_in(inner),
+        _ => None,
+    })
+}
+
+fn is_box(m: &Map<String, Value>) -> bool {
+    BOX_KEYS.iter().any(|k| m.get(*k).is_some_and(|v| v.is_array() || v.is_object())) || (["x1", "y1", "x2", "y2"].iter().all(|k| m.contains_key(*k))) || (["xmin", "ymin", "xmax", "ymax"].iter().all(|k| m.contains_key(*k)))
+}
+
+/// The boxes of one image from its list: objects, or parallel arrays (torchvision: `boxes`
+/// [[x1, y1, x2, y2]], with `scores` and `labels`).
+fn image_preds(m: &Map<String, Value>, list: &[Value], image_id: Option<Id>, image: Option<String>, out: &mut Vec<Pred>) {
+    let at = |key: &str, i: usize| m.get(key).and_then(Value::as_array).and_then(|a| a.get(i)).cloned();
+    for (i, item) in list.iter().enumerate() {
+        match item {
+            Value::Object(d) => out.push(Pred { image_id: id_of(d.get("image_id")).or(image_id.clone()), image: image_name_in(d).or(image.clone()), fields: d.clone() }),
+            Value::Array(b) if b.len() == 4 && b.iter().all(Value::is_number) => {
+                let mut fields = Map::new();
+                fields.insert("xyxy".into(), item.clone());
+                if let Some(v) = at("scores", i).or_else(|| at("confidences", i)) {
+                    fields.insert("score".into(), v);
+                }
+                if let Some(v) = at("labels", i).or_else(|| at("classes", i)).or_else(|| at("class_ids", i)) {
+                    fields.insert("label".into(), v);
+                }
+                out.push(Pred { image_id: image_id.clone(), image: image.clone(), fields });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Predictions in the shapes models write them: COCO results; a list of boxes that each name
+/// their image; a list of images with their boxes; `{"predictions": [...]}`; or
+/// `{"image.jpg": [boxes], ...}`.
+fn collect_preds(v: &Value, out: &mut Vec<Pred>) {
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                let Value::Object(m) = item else { continue };
+                let list = BOX_LIST_KEYS.iter().find_map(|k| m.get(*k).and_then(Value::as_array));
+                match list {
+                    Some(list) if !is_box(m) || m.get("boxes").is_some_and(Value::is_array) => image_preds(m, list, id_of(m.get("image_id")).or_else(|| id_of(m.get("id"))), image_name_in(m), out),
+                    _ => out.push(Pred { image_id: id_of(m.get("image_id")), image: image_name_in(m), fields: m.clone() }),
+                }
+            }
+        }
+        Value::Object(m) => {
+            if let Some(list) = ["predictions", "detections", "results", "annotations", "images"].iter().find_map(|k| m.get(*k)).filter(|v| v.is_array()) {
+                return collect_preds(list, out);
+            }
+            for (name, value) in m {
+                match value {
+                    Value::Array(list) => image_preds(m, list, None, Some(name.clone()), out),
+                    Value::Object(inner) => {
+                        if let Some(list) = BOX_LIST_KEYS.iter().find_map(|k| inner.get(*k).and_then(Value::as_array)) {
+                            image_preds(inner, list, None, Some(image_name_in(inner).unwrap_or_else(|| name.clone())), out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn num(m: &Map<String, Value>, key: &str) -> Option<f64> {
+    m.get(key).and_then(number).filter(|v| v.is_finite())
+}
+
+fn nums(v: &Value) -> Option<Vec<f64>> {
+    v.as_array()?.iter().map(number).collect::<Option<Vec<f64>>>().filter(|a| a.len() >= 4)
+}
+
+/// Keys a box can be written with as separate numbers, on the prediction itself.
+const CORNER_KEYS: &[&str] = &["x1", "y1", "x2", "y2", "xmin", "ymin", "xmax", "ymax", "x", "y", "left", "top", "width", "height", "w", "h"];
+
+/// [x, y, w, h] from a prediction's box, in whichever way it's written.
+fn pred_box(m: &Map<String, Value>) -> Option<Vec<f64>> {
+    let xyxy = |a: &[f64]| vec![a[0], a[1], a[2] - a[0], a[3] - a[1]];
+    let from_obj = |o: &Map<String, Value>| -> Option<Vec<f64>> {
+        if let (Some(a), Some(b), Some(c), Some(d)) = (num(o, "x1"), num(o, "y1"), num(o, "x2"), num(o, "y2")) {
+            return Some(xyxy(&[a, b, c, d]));
+        }
+        if let (Some(a), Some(b), Some(c), Some(d)) = (num(o, "xmin"), num(o, "ymin"), num(o, "xmax"), num(o, "ymax")) {
+            return Some(xyxy(&[a, b, c, d]));
+        }
+        let x = num(o, "x").or_else(|| num(o, "left"))?;
+        let y = num(o, "y").or_else(|| num(o, "top"))?;
+        let w = num(o, "width").or_else(|| num(o, "w"))?;
+        let h = num(o, "height").or_else(|| num(o, "h"))?;
+        Some(vec![x, y, w, h])
+    };
+    let says_xyxy = ["bbox_format", "box_format", "format"].iter().any(|k| m.get(*k).and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("xyxy")));
+    if let Some(b) = m.get("bbox").and_then(nums) {
+        return Some(if says_xyxy { xyxy(&b) } else { b[..4].to_vec() });
+    }
+    for key in ["xyxy", "bbox_xyxy", "box_xyxy", "box"] {
+        match m.get(key) {
+            Some(Value::Array(_)) => {
+                if let Some(b) = m.get(key).and_then(nums) {
+                    return Some(xyxy(&b));
+                }
+            }
+            Some(Value::Object(o)) => return from_obj(o),
+            _ => {}
+        }
+    }
+    if let Some(b) = m.get("xywh").and_then(nums) {
+        return Some(b[..4].to_vec());
+    }
+    if let Some(Value::Object(o)) = m.get("rect").or_else(|| m.get("bbox")) {
+        return from_obj(o);
+    }
+    from_obj(m)
+}
+
+/// A prediction's class: (number, name) as far as it says.
+fn pred_class(m: &Map<String, Value>) -> (Option<Id>, Option<String>) {
+    let id = id_of(m.get("category_id")).filter(|i| matches!(i, Id::Int(_)) || i.as_int().is_some());
+    let mut name = None;
+    let mut number = None;
+    for key in CLASS_KEYS {
+        match m.get(*key) {
+            Some(Value::String(s)) if !s.trim().is_empty() && name.is_none() => name = Some(s.trim().to_string()),
+            Some(Value::Number(n)) if number.is_none() => number = n.as_i64().map(Id::Int),
+            Some(Value::Object(o)) if name.is_none() => name = o.get("name").and_then(Value::as_str).map(str::to_string),
+            _ => {}
+        }
+    }
+    (id.or(number), name)
+}
+
+/// Read a model's predictions. COCO results name images by `image_id`: they're matched to the
+/// images of `paired` (the COCO or kwcoco set holding them). Predictions that name their image
+/// file (or have no COCO set to go with) are matched to the images by name, like any label file.
+pub fn read_results(bytes: &[u8], name: &str, source: &str, paired: Option<&LabelSet>, review: &mut Review) -> Result<LabelSet> {
+    let v: Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        // JSON lines: one prediction (or one image's) per line.
+        Err(e) => {
+            let text = String::from_utf8_lossy(bytes);
+            let lines: Vec<Value> = text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<std::result::Result<_, _>>().map_err(|_| e).with_context(|| format!("{name} isn't JSON"))?;
+            Value::Array(lines)
+        }
+    };
+    let mut preds = Vec::new();
+    collect_preds(&v, &mut preds);
+    preds.retain(|p| is_box(&p.fields) || pred_box(&p.fields).is_some());
+    if preds.is_empty() {
+        bail!("No predictions found in {name}. JetStream reads COCO results ([{{\"image_id\", \"category_id\", \"bbox\", \"score\"}}, …]) and lists of boxes that name their image file (\"file_name\" or \"image\").");
+    }
     let mut set = LabelSet::new(name, Role::Predictions, Format::CocoResults, source);
-    set.records = paired.records.iter().map(|r| Record { extra: None, added: false, ..r.clone() }).collect();
-    set.categories = paired.categories.clone();
-    set.cat_by_id = paired.cat_by_id.clone();
-    let rec_by_id = set.records.iter().enumerate().map(|(i, r)| (r.id.clone(), i as u32)).collect();
-    add_anns(&mut set, raw, &rec_by_id, review);
+    // By image id, when most predictions find their image in the COCO set.
+    let by_id = paired.filter(|ps| {
+        let ids: std::collections::HashSet<&Id> = ps.records.iter().map(|r| &r.id).collect();
+        let hits = preds.iter().filter(|p| p.image_id.as_ref().is_some_and(|i| ids.contains(i) || i.as_int().is_some_and(|n| ids.contains(&Id::Int(n))))).count();
+        hits > 0 && hits * 2 >= preds.len()
+    });
+    let mut rec_by_id: std::collections::HashMap<Id, u32> = std::collections::HashMap::new();
+    if let Some(ps) = by_id {
+        set.records = ps.records.iter().map(|r| Record { extra: None, added: false, ..r.clone() }).collect();
+        set.categories = ps.categories.clone();
+        set.cat_by_id = ps.cat_by_id.clone();
+        rec_by_id = set.records.iter().enumerate().map(|(i, r)| (r.id.clone(), i as u32)).collect();
+    } else {
+        let numbers_only = preds.iter().all(|p| p.image.is_none());
+        if let Some(ps) = paired {
+            set.warnings.push(format!("Fewer than half of the predictions' image ids are in {}: they were matched to the images by file name instead.", ps.name));
+            set.categories = ps.categories.clone();
+            set.cat_by_id = ps.cat_by_id.clone();
+        } else if numbers_only {
+            set.warnings.push("These predictions name images only by number (image_id), and there's no COCO file with them that lists the images: they were matched to file names by number (12 matches 000012.jpg). Add the COCO file they belong to for exact matching.".into());
+        }
+        for p in &preds {
+            let Some(file) = p.image.clone().or_else(|| p.image_id.as_ref().map(Id::to_string)) else { continue };
+            let key = Id::Text(file.clone());
+            if !rec_by_id.contains_key(&key) {
+                rec_by_id.insert(key.clone(), set.records.len() as u32);
+                set.records.push(Record { id: key, file_name: file, width: None, height: None, video_id: None, frame_index: None, extra: None, image: u32::MAX, added: false });
+            }
+        }
+    }
+    // Classes: by number when the COCO set (or the file) says which, else by name.
+    let mut by_name: std::collections::HashMap<String, Id> = set.categories.iter().filter_map(|c| review.categories.get(c.shared as usize).map(|cat| (cat.name.to_lowercase(), c.id.clone()))).collect();
+    let mut next = set.categories.iter().filter_map(|c| c.id.as_int()).max().unwrap_or(0) + 1;
+    let mut raws = Vec::with_capacity(preds.len());
+    let mut all_small = true;
+    for p in preds {
+        let image_id = if by_id.is_some() {
+            match p.image_id {
+                // "12" for an image listed as 12.
+                Some(i) if !rec_by_id.contains_key(&i) => i.as_int().map(Id::Int).filter(|n| rec_by_id.contains_key(n)).unwrap_or(i),
+                Some(i) => i,
+                None => continue,
+            }
+        } else {
+            match p.image.clone().or_else(|| p.image_id.as_ref().map(Id::to_string)) {
+                Some(f) => Id::Text(f),
+                None => continue,
+            }
+        };
+        let (class_num, label) = pred_class(&p.fields);
+        let category = match (class_num, label) {
+            (Some(n), _) if set.cat_by_id.contains_key(&n) || (by_id.is_some() && !matches!(&n, Id::Text(_))) => Some(n),
+            (n, Some(label)) => {
+                let key = label.to_lowercase();
+                Some(if let Some(id) = by_name.get(&key) {
+                    id.clone()
+                } else {
+                    let id = match n {
+                        Some(n) if !set.cat_by_id.contains_key(&n) => n,
+                        _ => {
+                            next += 1;
+                            Id::Int(next - 1)
+                        }
+                    };
+                    let shared = review.category(&label, None);
+                    set.cat_by_id.insert(id.clone(), shared);
+                    set.categories.push(SetCategory { id: id.clone(), shared, extra: None });
+                    by_name.insert(key, id.clone());
+                    id
+                })
+            }
+            (Some(n), None) => {
+                let shared = review.category(&format!("class {n}"), None);
+                set.cat_by_id.insert(n.clone(), shared);
+                set.categories.push(SetCategory { id: n.clone(), shared, extra: None });
+                Some(n)
+            }
+            (None, None) => None,
+        };
+        let mut fields = p.fields;
+        let bbox = pred_box(&fields);
+        // Read from separate numbers: those go (an edited box is written as bbox).
+        let boxed = BOX_KEYS.iter().any(|k| fields.get(*k).is_some_and(|v| v.is_array() || v.is_object()));
+        if bbox.is_some() && !boxed {
+            for k in CORNER_KEYS {
+                fields.remove(*k);
+            }
+        }
+        // The class is kept as the category (written back by name for named predictions).
+        if by_id.is_none() {
+            for k in CLASS_KEYS {
+                fields.remove(*k);
+            }
+        }
+        if let Some(b) = &bbox {
+            all_small &= b.iter().all(|v| (0.0..=1.0001).contains(v));
+        }
+        let score = SCORE_KEYS.iter().find_map(|k| num(&fields, k));
+        let segmentation = fields.remove("segmentation").or_else(|| {
+            let pts = fields.get("polygon").or_else(|| fields.get("points"))?;
+            let flat: Vec<f64> = match pts.as_array()?.first()? {
+                Value::Array(_) => pts.as_array()?.iter().filter_map(|p| Some([number(p.get(0)?)?, number(p.get(1)?)?])).flatten().collect(),
+                _ => pts.as_array()?.iter().filter_map(number).collect(),
+            };
+            (flat.len() >= 6).then(|| json!([flat]))
+        });
+        let keypoints = fields.remove("keypoints");
+        let id = id_of(fields.get("id")).filter(|i| matches!(i, Id::Int(_)));
+        for k in ["bbox", "box", "xyxy", "bbox_xyxy", "box_xyxy", "xywh", "rect", "bbox_format", "box_format", "category_id", "image_id", "id", "score", "confidence", "conf", "probability", "prob", "polygon", "points"] {
+            fields.remove(k);
+        }
+        raws.push(RawAnn { id, image_id, category_id: category, bbox, segmentation, score, track_id: None, keypoints, area: None, extra: fields });
+    }
+    if by_id.is_none() && all_small && !raws.is_empty() {
+        set.units = super::Units::Normalized;
+        set.warnings.push("Every box value is between 0 and 1: they were read as fractions of each picture's width and height.".into());
+    }
+    add_anns(&mut set, raws, &rec_by_id, review);
     Ok(set)
 }
 
@@ -454,7 +746,31 @@ pub fn write(review: &Review, set_idx: usize, style: Format, opts: &WriteOptions
     let rec_ids: Vec<Id> = set.records.iter().enumerate().map(|(i, r)| if from_yolo { Id::Int(i as i64 + 1) } else { r.id.clone() }).collect();
     let anns: Vec<Value> = set.anns.iter().filter(|a| keep_ann(review, set, a, opts)).filter_map(|a| ann_value(review, set, a, &cat_ids, &rec_ids, style)).collect();
     if style == Format::CocoResults {
-        return Ok(Value::Array(anns));
+        // Predictions read by image name (no COCO file to give ids): each says its image's
+        // name and its class's name, as they were read.
+        let named = set.format == Format::CocoResults && !set.records.is_empty() && set.records.iter().all(|r| matches!(&r.id, Id::Text(t) if *t == r.file_name));
+        if !named {
+            return Ok(Value::Array(anns));
+        }
+        let out = set
+            .anns
+            .iter()
+            .filter(|a| keep_ann(review, set, a, opts))
+            .filter_map(|a| ann_value(review, set, a, &cat_ids, &rec_ids, style).map(|v| (a, v)))
+            .map(|(a, mut v)| {
+                if let Value::Object(m) = &mut v {
+                    m.remove("image_id");
+                    if !IMAGE_KEYS.iter().any(|k| m.contains_key(*k)) {
+                        m.insert("file_name".into(), Value::String(set.records[a.rec as usize].file_name.clone()));
+                    }
+                    if let Some(c) = review.categories.get(a.category as usize) {
+                        m.insert("category_name".into(), Value::String(c.name.clone()));
+                    }
+                }
+                v
+            })
+            .collect();
+        return Ok(Value::Array(out));
     }
     let with_anns: std::collections::HashSet<u32> = set.anns.iter().filter(|a| keep_ann(review, set, a, opts)).map(|a| a.rec).collect();
     let mut images = Vec::with_capacity(set.records.len());

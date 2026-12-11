@@ -699,9 +699,11 @@ pub async fn load_set(client: Option<&GcsClient>, spec: &SetSpec, sets: &[LabelS
             set
         }
         Format::CocoResults => {
-            let paired = spec.pair_with.and_then(|i| sets.get(i)).or_else(|| sets.iter().find(|s| matches!(s.format, Format::Coco | Format::Kwcoco))).context("COCO results need a COCO or kwcoco set with the images: add that first")?;
+            // Image ids refer to a COCO set's images (the one chosen, else the first); without one,
+            // predictions are matched by the image names they give.
+            let paired = spec.pair_with.and_then(|i| sets.get(i)).or_else(|| sets.iter().find(|s| matches!(s.format, Format::Coco | Format::Kwcoco)));
             let bytes = read_bytes(client, &spec.path).await?;
-            super::coco::read_results(&bytes, &spec.name, &spec.path, paired, review)?
+            tokio::task::block_in_place(|| super::coco::read_results(&bytes, &spec.name, &spec.path, paired, review))?
         }
         Format::Yolo => {
             let (files, names) = yolo_files(client, &spec.path, spec.yolo_yaml.as_deref(), &cache.join("labels"), progress).await?;

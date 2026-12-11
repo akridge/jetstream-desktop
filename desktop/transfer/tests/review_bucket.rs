@@ -84,6 +84,8 @@ impl Bucket {
             ("lists/links.json", br#"["https://storage.googleapis.com/bucket/survey/site1/img_001.jpg", "https://storage.cloud.google.com/bucket/survey/site2/img_003.png?authuser=0"]"#.to_vec()),
             ("labels/coco_gs.json", coco(&["gs://bucket/survey/site1/img_001.jpg", "gs://bucket/survey/site2/img_003.png"]).into_bytes()),
             ("labels/coco_win.json", coco(&["C:\\data\\survey\\site1\\img_001.jpg", "D:\\export\\site2\\IMG_003.PNG"]).into_bytes()),
+            ("preds/model.json", br#"[{"file_name": "gs://bucket/survey/site1/img_001.jpg", "bbox": [4, 4, 10, 10], "score": 0.9, "label": "fish"}, {"file_name": "gs://bucket/survey/site2/img_003.png", "bbox": [1, 1, 5, 5], "score": 0.3, "label": "coral"}]"#.to_vec()),
+            ("preds/by_image.json", br#"{"img_001.jpg": [{"xmin": 4, "ymin": 4, "xmax": 14, "ymax": 14, "confidence": 0.8, "class": "fish"}], "img_002.jpg": [{"xmin": 1, "ymin": 1, "xmax": 3, "ymax": 3, "confidence": 0.2, "class": "fish"}]}"#.to_vec()),
             ("yolo/data.yaml", b"path: .\ntrain: images/train\nval: images/val\nnames:\n  0: fish\n  1: coral\n".to_vec()),
             ("yolo/train.txt", b"./images/train/a.jpg\n".to_vec()),
             ("yolo/images/train/a.jpg", jpeg(40, 20)),
@@ -113,6 +115,10 @@ fn coco(names: &[&str]) -> String {
 
 fn set(path: &str) -> SetSpec {
     SetSpec { name: "labels".into(), role: Role::GroundTruth, path: path.into(), format: None, yolo_task: None, yolo_yaml: None, pair_with: None, label_space: Default::default() }
+}
+
+fn predictions(path: &str) -> SetSpec {
+    SetSpec { name: "model".into(), role: Role::Predictions, ..set(path) }
 }
 
 fn catalog(path: &str) -> ImageSource {
@@ -219,4 +225,27 @@ async fn yolo_datasets() {
     let img = r.images.iter().find(|i| i.key.ends_with("a.jpg")).unwrap();
     let probe = jetstream_transfer::review::probe::probe(&b.client, img.object.as_ref().unwrap()).await.unwrap();
     assert_eq!((probe.width, probe.height), (40, 20));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn predictions_without_a_coco_file() {
+    let Some(b) = Bucket::new().await else { return };
+    // Recognised as predictions though they have no image_id.
+    for path in ["gs://bucket/preds/model.json", "gs://bucket/preds/by_image.json"] {
+        let sniffed = load::sniff_source(Some(&b.client), path).await.unwrap();
+        assert_eq!(sniffed.format, Format::CocoResults, "{path}");
+    }
+    // With a list of images: matched by name, two ways of writing them.
+    let r = b.open(catalog("gs://bucket/lists/plain.json"), vec![predictions("gs://bucket/preds/model.json"), predictions("gs://bucket/preds/by_image.json")]).await;
+    assert_eq!(r.join.sets.iter().map(|s| s.missing).collect::<Vec<_>>(), vec![0, 0], "{:?}", r.join);
+    assert_eq!(matched(&r), 4);
+    assert_eq!(r.sets[1].anns[0].bbox, Some([4.0, 4.0, 10.0, 10.0]));
+    // Predictions alone, no images chosen: their gs:// names are the images.
+    let r = b.open(ImageSource::None, vec![predictions("gs://bucket/preds/model.json")]).await;
+    assert_eq!(r.images.iter().filter(|i| i.object.is_some()).count(), 2, "{:?} {:?}", r.join, r.warnings);
+    // A label file whose names aren't in storage says which names it has and what's there.
+    let r = b.open(ImageSource::Prefix { gcs_prefix: "gs://bucket/yolo/images/".into() }, vec![predictions("gs://bucket/preds/by_image.json")]).await;
+    assert_eq!(r.join.sets[0].missing, 2);
+    assert_eq!(r.join.unmatched.len(), 2);
+    assert!(!r.join.examples.is_empty());
 }

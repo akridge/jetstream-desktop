@@ -522,6 +522,16 @@ where
     let progress = Arc::new(OpProgress::default());
     core.running.lock().unwrap().insert(op_id.to_string(), progress.clone());
     let finished = Arc::new(AtomicBool::new(false));
+    // Stops the ticker even if `work` panics.
+    struct Finish<'a>(&'a AtomicBool, &'a Core, &'a str);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            if let Ok(mut running) = self.1.running.lock() {
+                running.remove(self.2);
+            }
+        }
+    }
     let (tick_app, tick_progress, tick_done, tick_id) = (app.clone(), progress.clone(), finished.clone(), op_id.to_string());
     std::thread::spawn(move || {
         while !tick_done.load(Ordering::Relaxed) {
@@ -540,10 +550,47 @@ where
             std::thread::sleep(Duration::from_millis(250));
         }
     });
-    let result = work(progress).await;
-    finished.store(true, Ordering::Relaxed);
-    core.running.lock().unwrap().remove(op_id);
-    result
+    let _finish = Finish(&finished, core, op_id);
+    work(progress).await
+}
+
+/// The last panic: its message and where, for `bug_message`.
+static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+/// Where panics are written down (in the data folder, beside the server's crash log).
+fn crash_log() -> std::path::PathBuf {
+    data_dir().join("desktop-crash.log")
+}
+
+/// Record panics (message, place, time) in memory and in `crash_log`, then report them as usual.
+fn record_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let what = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown problem".into());
+        let place = info.location().map(|l| format!(" ({}:{})", l.file(), l.line())).unwrap_or_default();
+        let line = format!("{what}{place}");
+        if let Ok(mut last) = LAST_PANIC.lock() {
+            *last = Some(line.clone());
+        }
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let log = crash_log();
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+            use std::io::Write as _;
+            let _ = writeln!(f, "[{when}] JetStream {} hit a bug: {line}", env!("CARGO_PKG_VERSION"));
+        }
+        default(info);
+    }));
+}
+
+/// What to tell someone when a task stopped on a bug (a panic): what it was doing, what went
+/// wrong and where, and where it was written down.
+pub(crate) fn bug_message(doing: &str, fallback: &str) -> String {
+    let last = LAST_PANIC.lock().ok().and_then(|mut l| l.take());
+    let what = last.unwrap_or_else(|| fallback.to_string());
+    format!("JetStream hit a bug while {doing}: {what}. It's written down in {}: please send that file, with what you were opening, so it can be fixed.", crash_log().display())
 }
 
 async fn run_with_progress(app: &AppHandle, core: &Core, op_id: &str, plan: &Plan, soft_delete: bool) -> Result<OpResult, String> {
@@ -1456,6 +1503,7 @@ fn extend_macos_path() {
 fn main() {
     #[cfg(target_os = "macos")]
     extend_macos_path();
+    record_panics();
 
     let app = tauri::Builder::default()
         // Must be registered first: a second launch focuses the running app.
@@ -1619,6 +1667,15 @@ mod tests {
             server.push_log(line.to_string());
         }
         server
+    }
+
+    #[test]
+    fn a_crash_in_a_task_becomes_a_message() {
+        let joined = tauri::async_runtime::block_on(async { tauri::async_runtime::spawn(async { panic!("index out of bounds") }).await });
+        let e = joined.expect_err("a panicking task comes back as an error");
+        let msg = bug_message("opening the review", &e.to_string());
+        assert!(msg.starts_with("JetStream hit a bug while opening the review: "), "{msg}");
+        assert!(msg.contains("desktop-crash.log"), "{msg}");
     }
 
     #[test]
