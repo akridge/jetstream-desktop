@@ -35,6 +35,18 @@
   let dialogRef = $state();
   let addRef = $state();
   let log = $state('');
+  let copied = $state(false);
+
+  /** The startup failure and the server's output, for sending to someone. */
+  async function copyFailure() {
+    try {
+      await navigator.clipboard.writeText(`${app.server.message || 'JetStream could not start.'}\n\n${log}`);
+      copied = true;
+      setTimeout(() => (copied = false), 2000);
+    } catch {
+      copied = false;
+    }
+  }
 
   onMount(() => {
     app.start();
@@ -179,7 +191,10 @@
       <div class="failed">
         <p class="error">{app.server.message || 'JetStream could not start.'}</p>
         <pre>{log || '(no server output)'}</pre>
-        <p class="hint">Quit JetStream from the tray icon and open it again. If it keeps failing, send the text above to your data manager.</p>
+        <div class="failed-actions">
+          <button class="btn sm" onclick={copyFailure}>{copied ? 'Copied' : 'Copy the details'}</button>
+        </div>
+        <p class="hint">Quit JetStream from the tray icon and open it again. If it keeps failing, send the details to your data manager.</p>
       </div>
     {:else}
       <div class="loader"></div>
@@ -239,6 +254,11 @@
     color: var(--danger);
     font-weight: 600;
     text-align: center;
+    overflow-wrap: anywhere;
+  }
+  .failed-actions {
+    display: flex;
+    justify-content: flex-end;
   }
   pre {
     max-height: 320px;

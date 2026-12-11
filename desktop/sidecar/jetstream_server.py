@@ -17,7 +17,64 @@ def _exit_when_parent_exits(parent_pid: int) -> None:
             os._exit(0)
 
 
+CRASH_PREFIX = "JetStream server couldn't start:"
+
+
+def _report_crash(exc: BaseException) -> None:
+    """Say why the server stopped, last, where the app's startup screen shows it, and keep a copy.
+
+    Without this, a crash ends with PyInstaller's "Failed to execute script ... due to unhandled
+    exception", which names no cause.
+    """
+    import traceback
+
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    headline = f"{CRASH_PREFIX} {type(exc).__name__}: {exc}"
+    detail = (
+        f"{text}\n"
+        f"Program: {sys.executable}\n"
+        f"Started in: {os.getcwd()}\n"
+        f"Python {sys.version.split()[0]} on {sys.platform}\n"
+    )
+    for place in _crash_log_places():
+        try:
+            place.mkdir(parents=True, exist_ok=True)
+            (place / "server-crash.log").write_text(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n{detail}\n{headline}\n", encoding="utf-8")
+            detail += f"Saved to: {place / 'server-crash.log'}\n"
+            break
+        except OSError:
+            continue
+    try:
+        print(detail, file=sys.stderr, flush=True)
+        print(headline, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _crash_log_places():
+    """The data folder if it can be found without JetStream's settings, else the temp folder."""
+    import tempfile
+    from pathlib import Path
+
+    override = os.environ.get("JETSTREAM_DATA_DIR")
+    if override:
+        yield Path(override).expanduser()
+    elif sys.platform == "win32":
+        yield Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "JetStream"
+    yield Path(tempfile.gettempdir()) / "JetStream"
+
+
 def main() -> int:
+    try:
+        return _run()
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except BaseException as exc:
+        _report_crash(exc)
+        return 1
+
+
+def _run() -> int:
     multiprocessing.freeze_support()
 
     # The desktop app reads this process's output through a pipe; on Windows that would use

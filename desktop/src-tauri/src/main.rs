@@ -44,6 +44,8 @@ use tauri_plugin_shell::ShellExt;
 
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(120);
 const LOG_LINES: usize = 200;
+/// The start of the line the bundled server prints when it can't start (sidecar/jetstream_server.py).
+const SERVER_CRASH_PREFIX: &str = "JetStream server couldn't start:";
 
 /// Origins the desktop UI is served from (they differ by platform).
 const APP_ORIGINS: &str = "tauri://localhost,http://tauri.localhost,https://tauri.localhost,http://localhost:5173";
@@ -90,6 +92,18 @@ impl Server {
             log.pop_front();
         }
         log.push_back(line);
+    }
+
+    /// Why the server stopped, from its output: the line the bundled server prints last when it
+    /// can't start, else the error just before PyInstaller's "Failed to execute script".
+    fn crash_reason(&self) -> Option<String> {
+        let log = self.log.lock().unwrap();
+        let lines: Vec<&str> = log.iter().map(|l| l.trim_end()).collect();
+        if let Some(line) = lines.iter().rev().find(|l| l.starts_with(SERVER_CRASH_PREFIX)) {
+            return Some(line.to_string());
+        }
+        let at = lines.iter().rposition(|l| l.contains("Failed to execute script"))?;
+        lines[..at].iter().rev().find(|l| !l.is_empty() && !l.starts_with([' ', '\t', '^', '~']) && !l.starts_with("Traceback")).map(|l| format!("{SERVER_CRASH_PREFIX} {l}"))
     }
 
     fn log_text(&self) -> String {
@@ -1314,7 +1328,10 @@ fn start_server(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             if wait_app.state::<Server>().exited.load(Ordering::SeqCst) {
-                set_status(&wait_app, Phase::Failed, Some("The JetStream server stopped while starting.".into()));
+                // Give the last lines of output a moment to arrive.
+                std::thread::sleep(Duration::from_millis(300));
+                let reason = wait_app.state::<Server>().crash_reason();
+                set_status(&wait_app, Phase::Failed, Some(reason.unwrap_or_else(|| "The JetStream server stopped while starting.".into())));
                 return;
             }
             if started.elapsed() > SERVER_START_TIMEOUT {
@@ -1590,4 +1607,28 @@ fn main() {
         RunEvent::Reopen { .. } => show_main_window(app),
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server_with(lines: &[&str]) -> Server {
+        let server = Server::default();
+        for line in lines {
+            server.push_log(line.to_string());
+        }
+        server
+    }
+
+    #[test]
+    fn finds_why_the_server_stopped() {
+        // The bundled server's own last line.
+        let s = server_with(&["Traceback (most recent call last):", "  File \"x.py\", line 1", "KeyError: 'a'", "", "JetStream server couldn't start: KeyError: 'a'"]);
+        assert_eq!(s.crash_reason().as_deref(), Some("JetStream server couldn't start: KeyError: 'a'"));
+        // An older server: the error just before PyInstaller's line.
+        let s = server_with(&["Traceback (most recent call last):", "  File \"x.py\", line 1, in <module>", "    import y", "    ^^^^^^^^", "ModuleNotFoundError: No module named 'y'", "[PYI-23636:ERROR] Failed to execute script 'jetstream-server' due to unhandled exception!"]);
+        assert_eq!(s.crash_reason().as_deref(), Some("JetStream server couldn't start: ModuleNotFoundError: No module named 'y'"));
+        assert_eq!(server_with(&["INFO: started", "server exited (code Some(1))"]).crash_reason(), None);
+    }
 }

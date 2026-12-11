@@ -19,6 +19,7 @@ the next version are kept by the release bump; otherwise it adds them from commi
     - A short list is looked up file by file; a long one is found by listing only the folders it uses.
     - A folder that can't be listed doesn't stop the review.
 - **YOLO datasets:** a `labels/` folder or `data.yaml` is read on its own, without `train.txt` lists. Without an image folder, the images are found above `labels/`. The viewer reads each picture's size itself, so labels show without waiting for the full-size picture, and it says why when that picture doesn't load.
+- **Startup errors:** when the bundled server can't start, the startup screen says why (not just "Failed to execute script") and has a **Copy the details** button; the details are also saved to `server-crash.log` in the data folder.
 
 ## 0.2.12
 
