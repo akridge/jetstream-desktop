@@ -11,6 +11,10 @@ plus the pinned PyInstaller installed:
 
     pip install -r requirements.txt -r desktop/requirements-build.txt
     python desktop/scripts/build_sidecar.py [--portable]
+
+For a server less likely to be flagged by virus scanners, install PyInstaller with
+`python desktop/scripts/install_pyinstaller.py` instead (it compiles PyInstaller's launcher;
+needs a C compiler), as CI does.
 """
 
 import argparse
