@@ -1,7 +1,7 @@
 # Download and install
 
 Published builds are available from the [desktop releases page](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases). New versions built on `main` and manually tagged builds first create a draft release, which is not available until a maintainer publishes it.
-When available, development builds can also be downloaded from [GitHub Actions](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/actions/workflows/desktop.yml) (open a successful run and scroll to **Artifacts**). Windows and Linux portable builds have separate `-portable` artifacts; installers are in `-installers` artifacts. GitHub wraps each artifact in a ZIP, so unzip the artifact first to reach the portable ZIP.
+When available, development builds of the Windows portable version can also be downloaded from [GitHub Actions](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/actions/workflows/desktop.yml) (open a successful run and scroll to **Artifacts**: `jetstream-desktop-windows-portable`). GitHub wraps each artifact in a ZIP, so unzip the artifact first to reach the portable ZIP. Actions doesn't build the installers or the macOS and Linux versions.
 
 ## Before you install: Google Cloud SDK
 
@@ -39,7 +39,7 @@ When available, development builds can also be downloaded from [GitHub Actions](
 
 === "Installer"
 
-    [Download a Windows installer from Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases) or use the Windows installers artifact from a successful [Actions run](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/actions/workflows/desktop.yml).
+    [Download a Windows installer from Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases).
 
     Adds JetStream to the Start menu. Data is kept in `%LOCALAPPDATA%\JetStream`.
 
@@ -51,7 +51,7 @@ Windows 10 and 11 include the WebView2 runtime JetStream needs.
 
 ## macOS
 
-1. Download the macOS `.dmg` from [Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases) or a successful [Actions run](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/actions/workflows/desktop.yml). The build is for Apple silicon Macs (M1 and later); Intel Macs aren't supported yet.
+1. Download the macOS `.dmg` from [Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases). The build is for Apple silicon Macs (M1 and later); Intel Macs aren't supported yet.
 2. Open the disk image and drag **JetStream** to **Applications**.
 3. Open JetStream from Applications. Its data is kept in `~/Library/Application Support/JetStream`.
 
@@ -68,7 +68,7 @@ Closing the window keeps JetStream running so uploads continue. Click its Dock o
 
 === ".deb (Debian, Ubuntu)"
 
-    [Download the Linux .deb from Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases) or use the Linux installers artifact from a successful [Actions run](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/actions/workflows/desktop.yml).
+    [Download the Linux .deb from Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases).
 
     ```bash
     sudo apt install ./JetStream_<version>_amd64.deb
@@ -78,7 +78,7 @@ Closing the window keeps JetStream running so uploads continue. Click its Dock o
 
 === "AppImage (most distributions)"
 
-    [Download the Linux AppImage from Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases) or use the Linux installers artifact from a successful [Actions run](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/actions/workflows/desktop.yml).
+    [Download the Linux AppImage from Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases).
 
     ```bash
     chmod +x JetStream_<version>_amd64.AppImage
@@ -87,7 +87,7 @@ Closing the window keeps JetStream running so uploads continue. Click its Dock o
 
 === "Portable zip"
 
-    [Download the Linux portable ZIP from Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases) or use the Linux portable artifact from a successful [Actions run](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/actions/workflows/desktop.yml). Unzip it and run `./JetStream`.
+    [Download the Linux portable ZIP from Releases](https://github.com/MichaelAkridge-NOAA/jetstream-desktop/releases). Unzip it and run `./JetStream`.
     Needs WebKitGTK 4.1 (`sudo apt install libwebkit2gtk-4.1-0` on Ubuntu and Debian).
 
 The tray icon needs a desktop with AppIndicator support (on GNOME, the AppIndicator extension).

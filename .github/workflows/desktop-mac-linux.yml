@@ -1,6 +1,6 @@
 name: Build desktop app (macOS)
 
-# An optional manual macOS (.dmg) build. The main desktop.yml workflow also builds macOS.
+# A manual macOS (.dmg) build. The main desktop.yml workflow builds only the Windows portable zip.
 on:
   workflow_dispatch:
 

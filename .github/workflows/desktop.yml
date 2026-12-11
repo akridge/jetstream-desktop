@@ -1,17 +1,17 @@
-name: Build desktop app (Windows, macOS and Linux)
+name: Build desktop app (Windows portable)
 
-# Builds JetStream Desktop for Windows (the portable .zip, the main download, plus the .msi and
-# setup .exe installers), macOS (a .dmg), and Linux (a portable .zip plus .AppImage and .deb),
-# each uploaded as a workflow artifact. It runs on pushes
-# that change the app (any branch), by hand from the Actions tab, and on tags like
-# desktop-v0.2.0. Main pushes bump the patch version and create a draft after successful builds.
+# Builds the JetStream Desktop Windows portable .zip (unzip and run, no install) and uploads it
+# as a workflow artifact. No installers and no macOS or Linux builds: run
+# desktop/scripts/build_desktop.py on those systems for them (desktop-mac-linux.yml is a manual
+# macOS build). It runs on pushes that change the app (any branch), by hand from the Actions
+# tab, and on tags like desktop-v0.2.0. Main pushes bump the patch version and create a draft
+# release with the portable zip after a successful build.
 #
 # Versions: desktop/src-tauri/tauri.conf.json is the source of truth; set_version.py keeps the
 # other desktop version files in sync. The Python package is versioned separately. Every build also
 # carries its build number and commit (JETSTREAM_BUILD / JETSTREAM_COMMIT below), shown in the
 # app and in the portable zip's name: JetStream-0.2.0-build18-windows-x64-portable.zip.
 #
-# Linux builds on ubuntu-22.04 so the AppImage also runs on older distributions.
 # To build locally instead: desktop/scripts/build_windows.ps1 or desktop/scripts/build_desktop.py.
 on:
   workflow_dispatch:
@@ -85,14 +85,7 @@ jobs:
   build:
     needs: prepare-release
     if: always() && !cancelled() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-          - platform: macos-latest
-          - platform: ubuntu-22.04
-    runs-on: ${{ matrix.platform }}
+    runs-on: windows-latest
     permissions:
       contents: write
     env:
@@ -102,12 +95,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.prepare-release.outputs.build_ref || github.sha }}
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -137,7 +124,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r desktop/requirements-build.txt
-          python desktop/scripts/build_sidecar.py ${{ runner.os != 'macOS' && '--portable' || '' }}
+          python desktop/scripts/build_sidecar.py --portable
 
       - name: Build JetStream upload engine
         run: python desktop/scripts/build_engine.py
@@ -150,71 +137,36 @@ jobs:
         working-directory: desktop
         run: npm run test:ui
 
-      - name: Release notes
-        # A release tag needs a section for its version in desktop/CHANGELOG.md; that section
-        # becomes the release's description.
-        id: notes
-        if: startsWith(github.ref, 'refs/tags/desktop-v')
-        shell: bash
-        run: |
-          python desktop/scripts/release_notes.py "${{ github.ref_name }}" -o release-notes.md
-          {
-            echo "body<<JETSTREAM_NOTES_END"
-            cat release-notes.md
-            echo "JETSTREAM_NOTES_END"
-          } >> "$GITHUB_OUTPUT"
+      - name: Build the app
+        # The app only: --no-bundle skips the .msi and setup .exe installers.
+        working-directory: desktop
+        run: npx tauri build --no-bundle
 
-      - name: Build installers
-        uses: tauri-apps/tauri-action@v0
-        with:
-          projectPath: desktop
-          tagName: ${{ startsWith(github.ref, 'refs/tags/desktop-v') && github.ref_name || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/desktop-v') && format('JetStream Desktop {0}', github.ref_name) || '' }}
-          releaseBody: ${{ steps.notes.outputs.body }}
-          releaseDraft: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Check the bundled server starts (macOS)
-        # Catches signing problems that stop the server loading Python ("different Team IDs").
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          app=$(find desktop/src-tauri/target -maxdepth 6 -type d -path '*/bundle/macos/*.app' | head -n 1)
-          test -n "$app" || { echo "No .app bundle found"; exit 1; }
-          codesign -dv --verbose=4 "$app" 2>&1
-          codesign -dv --verbose=4 "$app/Contents/MacOS/jetstream-server" 2>&1
-          "$app/Contents/MacOS/jetstream-server" --help > server-help.log 2>&1 || { cat server-help.log; exit 1; }
-          if grep -q "Failed to load Python shared library" server-help.log; then cat server-help.log; exit 1; fi
-
-      - name: Package portable build and collect installers
-        # JetStream-<version>-build<N>-<windows|linux>-x64-portable.zip (unzip and run, no
-        # install; the server is a folder inside it) plus the installers: .msi and setup .exe on
-        # Windows, .dmg on macOS, and .AppImage and .deb on Linux.
-        run: python desktop/scripts/build_desktop.py --package-only
-
-      - name: Upload installers
-        uses: actions/upload-artifact@v7
-        with:
-          name: jetstream-desktop-${{ matrix.platform }}-installers
-          path: |
-            desktop/release/*
-            !desktop/release/*-portable.zip
-          if-no-files-found: error
+      - name: Package portable build
+        # JetStream-<version>-build<N>-windows-x64-portable.zip: the app, the upload engine and
+        # the server (a folder inside it).
+        run: python desktop/scripts/build_desktop.py --package-only --portable-only
 
       - name: Upload portable build
-        if: runner.os != 'macOS'
         uses: actions/upload-artifact@v7
         with:
-          name: jetstream-desktop-${{ matrix.platform }}-portable
+          name: jetstream-desktop-windows-portable
           path: desktop/release/*-portable.zip
           if-no-files-found: error
 
+      - name: Release notes
+        # A release tag needs a section for its version in desktop/CHANGELOG.md; that section
+        # becomes the release's description.
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        run: python desktop/scripts/release_notes.py "${{ github.ref_name }}" -o release-notes.md
+
       - name: Attach portable build to the draft release
-        if: startsWith(github.ref, 'refs/tags/desktop-v') && runner.os != 'macOS'
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
+          name: JetStream Desktop ${{ github.ref_name }}
+          body_path: release-notes.md
           draft: true
           files: desktop/release/*-portable.zip
 
