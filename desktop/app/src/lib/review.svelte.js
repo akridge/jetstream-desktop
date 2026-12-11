@@ -1,7 +1,7 @@
 // The open dataset review: what it is, the browse query, the viewer, and corrections (sent to
 // the desktop core, which keeps the edit log). Views read this and call its methods.
 
-import { cancelCloudOp, catalogDiscard, newOpId, review, reviewList, reviewOpen } from './platform.js';
+import { cancelCloudOp, catalogDiscard, newOpId, review, reviewList, reviewOpen, reviewTracked } from './platform.js';
 import { app } from './state.svelte.js';
 
 export function defaultQuery() {
@@ -17,9 +17,14 @@ class ReviewSession {
   opened = $state(null);
   overview = $state(null);
   tab = $state('overview');
-  /** Opening: { opId, name, tick } while it runs. */
+  /** Opening: { opId, name, tick, quiet, stopped } while it runs. */
   opening = $state(null);
   error = $state('');
+  /** Sources that failed to open in the background, to change and try again: { spec, id }. */
+  failed = $state(null);
+  /** Checking the open review's images against storage: { opId } while it runs, then
+   * { changes } (added, removed, changed, listed_at) or { error }. */
+  storage = $state(null);
   /** Bumped after every change, so lists and pictures reload. */
   version = $state(0);
   canUndo = $state(false);
@@ -55,13 +60,15 @@ class ReviewSession {
    * `quiet`: the caller shows the error (the Sources sheet, which stays open to fix them) and
    * keeps a Catalogs listing it handed over until it's done with it.
    */
-  async open({ spec = null, id = null, catalogOp = null, quiet = false } = {}) {
+  async open({ spec = null, id = null, catalogOp = null, quiet = false, reload = false } = {}) {
     const opId = newOpId();
-    this.opening = { opId, name: spec?.name || this.list.find((r) => r.id === id)?.name || 'review', tick: null, stopped: false };
+    const name = spec?.name || this.list.find((r) => r.id === id)?.name || 'review';
+    this.opening = { opId, name, tick: null, stopped: false, quiet };
     this.error = '';
+    this.failed = null;
     let ok = false;
     try {
-      const opened = await reviewOpen(opId, { spec, id, catalogOp }, (tick) => {
+      const opened = await reviewOpen(opId, { spec, id, catalogOp, reload }, (tick) => {
         if (this.opening?.opId === opId) this.opening = { ...this.opening, tick };
       });
       this.opened = opened;
@@ -75,16 +82,29 @@ class ReviewSession {
       this.evaluation = null;
       this.version++;
       this.tab = 'overview';
+      this.#stopCheck();
+      this.storage = null;
       app.savePrefs({ review_last: opened.info.id });
+      // Opened in the background while elsewhere in the app: say it's ready.
+      if (!this.opening?.quiet && app.view !== 'review') app.toast(`The review ${opened.info.name} is open.`, 'success', { action: { label: 'Show', run: () => (app.view = 'review') }, timeout: 10000 });
+      // Opened from the files listed last time: check storage for changes, in the background.
+      if (opened.listing?.saved && Date.now() / 1000 - opened.listing.listed_at > 300) this.checkStorage();
       if (opened.replay_failed?.length) app.toast(`${opened.replay_failed.length} earlier ${opened.replay_failed.length === 1 ? "correction doesn't" : "corrections don't"} apply to the files any more (they changed). See Versions › History.`, 'warning', { timeout: 10000 });
       this.refreshList();
       ok = true;
       return { ok };
     } catch (err) {
+      const mine = this.opening?.opId === opId ? this.opening : null;
       // Stopped on purpose: nothing to explain.
-      const stopped = this.opening?.opId === opId && this.opening.stopped;
+      const stopped = !!mine?.stopped;
       const error = stopped ? '' : message(err) || "The review couldn't be opened.";
-      if (!quiet) this.error = error;
+      // The caller shows it, unless it was sent to the background meanwhile.
+      quiet = mine ? mine.quiet : quiet;
+      if (!quiet && error) {
+        this.error = error;
+        if (spec) this.failed = { spec, id };
+        if (app.view !== 'review') app.toast(`Couldn't open the review ${name}: ${error}`, 'error', { action: { label: 'Show', run: () => (app.view = 'review') }, timeout: 15000 });
+      }
       this.refreshList();
       return { ok: false, error, stopped };
     } finally {
@@ -99,7 +119,37 @@ class ReviewSession {
     cancelCloudOp(this.opening.opId);
   }
 
+  /** Let the opening go on while the Sources sheet is closed: failures are shown here then. */
+  toBackground() {
+    if (this.opening) this.opening = { ...this.opening, quiet: false };
+  }
+
+  /** List the open review's images again and compare (a newer listing is kept for next time). */
+  async checkStorage() {
+    if (!this.id || this.storage?.opId) return;
+    const id = this.id;
+    const opId = newOpId();
+    this.storage = { opId };
+    try {
+      const changes = await reviewTracked('check_storage', opId, { id });
+      if (this.id === id) this.storage = { changes };
+    } catch (err) {
+      if (this.id === id) this.storage = /stopped/.test(message(err)) ? null : { error: message(err) };
+    }
+  }
+
+  #stopCheck() {
+    if (this.storage?.opId) cancelCloudOp(this.storage.opId);
+  }
+
+  /** Open the review again with the files as storage has them now. */
+  update() {
+    if (this.id) this.open({ id: this.id, reload: true });
+  }
+
   close() {
+    this.#stopCheck();
+    this.storage = null;
     if (this.id) review('close', { id: this.id }).catch(() => {});
     this.opened = null;
     this.overview = null;

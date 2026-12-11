@@ -17,7 +17,7 @@
   import { FORMAT_NAMES, n, plural } from '../../lib/review.js';
   import { relativeTime, dateTime } from '../../lib/format.js';
 
-  const WRITABLE = ['coco', 'kwcoco', 'coco_results', 'yolo'];
+  const WRITABLE = ['coco', 'kwcoco', 'coco_results', 'yolo', 'viame_csv'];
 
   let sets = $derived(session.sets.map((s, i) => ({ ...s, i })));
   let set = $state(0);
@@ -178,6 +178,7 @@
       <button class="btn primary" disabled={saving} onclick={saveVersion}><Save size={15} />{saving ? 'Saving…' : 'Save version'}</button>
     </div>
     {#if format === 'yolo'}<p class="hint">YOLO uses 0–1 coordinates, so each image's size must be known (Overview › Read sizes). Writes a folder of .txt files and data.yaml.</p>{/if}
+    {#if format === 'viame_csv'}<p class="hint">One CSV row per box, as VIAME and DIVE read them: tracks keep their ids, video frames their times, and other species, lengths and attributes are written back as they were.</p>{/if}
     {#if format === 'coco_results'}<p class="hint">COCO results list predictions by image id; the image list stays in the COCO file they came with.</p>{/if}
   {/if}
 </div>

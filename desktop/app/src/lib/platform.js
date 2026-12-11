@@ -523,9 +523,9 @@ export async function reviewDiscover(bucket, prefix) {
 }
 
 /** Open a review (new sources with `spec`, or a saved one by `id`); onProgress({ stage, done, total }). */
-export function reviewOpen(opId, { spec = null, id = null, catalogOp = null } = {}, onProgress) {
+export function reviewOpen(opId, { spec = null, id = null, catalogOp = null, reload = false } = {}, onProgress) {
   if (!isDesktop) return Promise.reject(desktopOnly());
-  return withOpProgress(opId, onProgress, () => invoke('review_open', { opId, spec, id, catalogOp }));
+  return withOpProgress(opId, onProgress, () => invoke('review_open', { opId, spec, id, catalogOp, reload }));
 }
 
 export async function reviewList() {

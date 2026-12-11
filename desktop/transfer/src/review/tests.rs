@@ -311,3 +311,67 @@ fn predictions_that_name_their_images() {
     let err = coco::read_results(br#"[{"name": "x"}]"#, "model", "p.json", None, &mut review).unwrap_err();
     assert!(err.to_string().contains("No predictions"), "{err}");
 }
+
+#[test]
+fn viame_csv_reads_joins_and_writes_back() {
+    let dets = "# 1: Detection or Track-id,2: Video or Image Identifier,3: Unique Frame Identifier,4-7: Img-bbox(TL_x,TL_y,BR_x,BR_y),8: Detection or Length Confidence,9: Target Length (0 or -1 if invalid),10-11+: Repeated Species,Confidence Pairs or Attributes\n\
+0,img_0001.png,0,120,44,210,130,0.92,-1,scallop,0.92,starfish,0.05\n\
+1,img_0001.png,0,10,10,20,30,0.40,12.5,starfish,0.4,(poly) 10 10 20 10 20 30 10 30,(atr) occluded true\n\
+2,img_0002.png,1,5,5,15,15,0.7,-1,scallop,0.7\n";
+    let tracks = "# metadata,fps: 5\n7,00:00:00.000000,0,1,2,11,12,1,-1,fish,1\n7,00:00:00.200000,1,2,3,12,13,1,-1,fish,1\n9,00:00:00.200000,1,50,50,60,60,1,-1,crab,1\n";
+    let mut review = Review::default();
+    let model = viame::read(dets, "model", Role::Predictions, "gs://b/runs/detections.csv", &mut review).unwrap();
+    let gt = viame::read(tracks, "gt", Role::GroundTruth, "gs://b/labels/clip_tracks.csv", &mut review).unwrap();
+    let mut sets = vec![gt, model];
+    let objects = vec![obj("survey/img_0001.png"), obj("survey/img_0002.png"), obj("survey/img_0003.png"), obj("videos/clip.mp4")];
+    let (images, report) = join::join(objects, &HashMap::new(), &mut sets, &JoinOptions::default());
+    assert_eq!((report.sets[0].missing, report.sets[0].frames), (0, 2), "{:?}", report.sets[0]);
+    assert_eq!(report.sets[1].missing, 0, "{:?}", report.sets[1]);
+    review.images = images;
+    review.sets = sets;
+    review.join = report;
+    review.reindex();
+    let frame1 = key_of(&review, "videos/clip.mp4#1");
+    assert_eq!(review.sets[0].live().filter(|a| review.sets[0].records[a.rec as usize].image == frame1).count(), 2);
+    assert_eq!(review.images[frame1 as usize].fps, Some(5.0));
+    let img1 = key_of(&review, "survey/img_0001.png");
+    assert_eq!(review.sets[1].records[review.sets[1].anns[0].rec as usize].image, img1);
+
+    // A box drawn on a frame the file didn't list is written with that frame's time.
+    let frame3 = review.images.len() as u32;
+    let mut row = review.images[frame1 as usize].clone();
+    row.key = "videos/clip.mp4#3".into();
+    row.frame = Some(3);
+    review.images.push(row.clone());
+    let set = &mut review.sets[0];
+    let rec = set.record_for(frame3, &row);
+    let fish = set.anns[0].category;
+    let mut ann = Ann::new(set.next_ann_id(), rec, fish);
+    ann.bbox = Some([4.0, 4.0, 10.0, 10.0]);
+    set.anns.push(ann);
+    review.reindex();
+
+    let (text, images, labels, no_size) = viame::write(&review, 0, &WriteOptions::default()).unwrap();
+    assert_eq!((images, labels, no_size), (3, 4, 0), "{text}");
+    assert!(text.starts_with(viame::HEADER) && text.contains("fps: 5"), "{text}");
+    assert!(text.contains("7,00:00:00.200000,1,2,3,12,13,"), "{text}");
+    assert!(text.contains(",00:00:00.600000,3,4,4,14,14,"), "{text}");
+    let mut again = Review::default();
+    let back = viame::read(&text, "gt", Role::GroundTruth, "gs://b/labels/clip_tracks.v1.csv", &mut again).unwrap();
+    assert_eq!((back.records.len(), back.anns.len()), (3, 4));
+    assert_eq!(back.anns.iter().filter(|a| a.track() == Some("7")).count(), 2);
+
+    let (text, _, labels, _) = viame::write(&review, 1, &WriteOptions { drop_excluded: true, min_score: Some(0.5) }).unwrap();
+    assert_eq!(labels, 2, "{text}");
+    let (text, _, _, _) = viame::write(&review, 1, &WriteOptions::default()).unwrap();
+    let back = viame::read(&text, "model", Role::Predictions, "detections.v1.csv", &mut again).unwrap();
+    assert_eq!(back.anns.len(), 3);
+    let starfish = back.anns.iter().find(|a| (a.score - 0.4).abs() < 1e-6).unwrap();
+    assert_eq!(starfish.bbox, Some([10.0, 10.0, 10.0, 20.0]));
+    assert_eq!(starfish.poly.as_ref().unwrap()[0].len(), 8);
+    let extra = extra_map(starfish.more.as_ref().unwrap().extra.as_deref());
+    assert_eq!((extra["length"].clone(), extra["attributes"].clone()), (json!(12.5), json!(["(atr) occluded true"])));
+    let first = back.anns.iter().find(|a| (a.score - 0.92).abs() < 1e-6).unwrap();
+    assert_eq!(extra_map(first.more.as_ref().unwrap().extra.as_deref())["classes"], json!([["scallop", 0.92], ["starfish", 0.05]]));
+    assert_eq!(export::version_name(&review.sets[0], Format::ViameCsv, 2), "clip_tracks.v2.csv");
+}

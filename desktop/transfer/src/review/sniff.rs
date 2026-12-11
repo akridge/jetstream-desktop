@@ -9,18 +9,21 @@ pub struct Sniffed {
     pub format: Format,
     /// A few words for the Sources sheet ("COCO, 3 categories seen").
     pub detail: String,
+    /// A model's output (scores below 1) rather than labels people drew.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub predictions: bool,
 }
 
 fn has(text: &str, key: &str) -> bool {
     text.contains(&format!("\"{key}\""))
 }
 
-/// Names files in a bucket (a list of images).
+/// Names files in a bucket (a list of files).
 fn has_gs(text: &str) -> bool {
     text.contains("gs://") || text.contains("storage.googleapis.com/") || text.contains("storage.cloud.google.com/")
 }
 
-const IMAGE_LIST: &str = "List of images (gs:// paths)";
+const IMAGE_LIST: &str = "List of files (gs:// paths)";
 const PREDICTIONS: &str = "A model's predictions (boxes for named images)";
 
 /// Boxes, the way models write them.
@@ -38,7 +41,7 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
     let text = String::from_utf8_lossy(head);
     let text = text.trim_start_matches('\u{feff}');
     let first = text.trim_start().chars().next();
-    let out = |format: Format, detail: &str| Sniffed { format, detail: detail.to_string() };
+    let out = |format: Format, detail: &str| Sniffed { format, detail: detail.to_string(), predictions: format == Format::CocoResults };
     if lower.ends_with(".yaml") || lower.ends_with(".yml") {
         return if text.contains("names") { out(Format::Yolo, "YOLO dataset file (data.yaml)") } else { out(Format::Unknown, "YAML without class names") };
     }
@@ -52,6 +55,11 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
     }
     if lower.ends_with(".zip") || lower.ends_with(".gz") {
         return out(Format::Unknown, "Compressed files aren't read yet: unzip it first");
+    }
+    if lower.ends_with(".csv") && super::viame::looks_like(text) {
+        let predictions = super::viame::has_scores(text);
+        let detail = if predictions { "VIAME CSV: a model's boxes and tracks" } else { "VIAME CSV: boxes and tracks" };
+        return Sniffed { predictions, ..out(Format::ViameCsv, detail) };
     }
     if lower.ends_with(".csv") || lower.ends_with(".tsv") {
         let header = text.lines().next().unwrap_or("").to_ascii_lowercase();
@@ -90,7 +98,7 @@ pub fn sniff(name: &str, head: &[u8]) -> Sniffed {
             } else if has_boxes(text) && names_images(text) {
                 out(Format::CocoResults, PREDICTIONS)
             } else if has(text, "instances") || has(text, "instances_grouped") || has(text, "flat_instances") {
-                out(Format::Oasis, "Image catalog (OASIS JSON)")
+                out(Format::Oasis, "List of files (OASIS catalog)")
             } else if has(text, "sites") {
                 out(Format::Sites, "Site list")
             } else if has_gs(text) {
@@ -129,7 +137,13 @@ mod tests {
         assert_eq!(sniff("data.yaml", b"names:\n  0: fish").format, Format::Yolo);
         assert_eq!(sniff("x.txt", b"0 0.5 0.5 0.1 0.1").format, Format::Yolo);
         assert_eq!(sniff("readme.md", b"# hello").format, Format::Unknown);
-        // Lists of images, in any shape.
+        // VIAME / DIVE CSV, with its header or without.
+        let viame = sniff("clip_tracks.csv", b"# 1: Detection or Track-id,2: Video or Image Identifier,3: Unique Frame Identifier\n0,00:00:00.000000,0,1,2,30,40,1,-1,fish,1\n");
+        assert_eq!((viame.format, viame.predictions), (Format::ViameCsv, false));
+        let viame = sniff("dets.csv", b"0,gs://b/a.png,0,1,2,30,40,0.81,-1,fish,0.81\n1,gs://b/b.png,1,1,2,30,40,0.4,-1,crab,0.4\n");
+        assert_eq!((viame.format, viame.predictions), (Format::ViameCsv, true));
+        assert_eq!(sniff("list.csv", b"id,path\n1,gs://b/a.jpg\n").format, Format::Oasis);
+        // Lists of files, in any shape.
         assert_eq!(sniff("list.json", b"[\"gs://b/a.jpg\", \"gs://b/b.jpg\"]").format, Format::Oasis);
         assert_eq!(sniff("list.json", br#"{"images": ["gs://b/a.jpg"]}"#).format, Format::Oasis);
         assert_eq!(sniff("list.json", br#"[{"uri": "gs://b/a.jpg", "lat": 19.5, "lon": -155.9}]"#).format, Format::Oasis);

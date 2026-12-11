@@ -249,3 +249,108 @@ async fn predictions_without_a_coco_file() {
     assert_eq!(r.join.unmatched.len(), 2);
     assert!(!r.join.examples.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_folders_side_by_side() {
+    use jetstream_transfer::catalog::{self, CatalogRequest};
+    let Some(b) = Bucket::new().await else { return };
+    // Deep folders, files on the way down, and a level with more folders than are split.
+    let mut names: Vec<String> = Vec::new();
+    for site in ["A", "B", "C"] {
+        for day in 1..=3 {
+            names.push(format!("deep/{site}/day{day}/img_{day}.jpg"));
+        }
+        names.push(format!("deep/{site}/top.jpg"));
+    }
+    names.push("deep/root.jpg".into());
+    for i in 0..70 {
+        names.push(format!("many/f{i:02}/x.jpg"));
+    }
+    let http = GcsClient::http_client();
+    for name in &names {
+        let url = format!("{}/upload/storage/v1/b/bucket/o?uploadType=media&name={}", b._emulator.base, jetstream_transfer::gcs::encode(name));
+        http.post(url).body(jpeg(4, 4)).send().await.unwrap().error_for_status().unwrap();
+    }
+    for (prefix, want) in [("gs://bucket/deep/", 13), ("gs://bucket/many/", 70), ("gs://bucket/deep", 13)] {
+        let request: CatalogRequest = serde_json::from_value(serde_json::json!({ "gcs_prefix": prefix, "kinds": ["images"] })).unwrap();
+        let progress = OpProgress::default();
+        let listing = catalog::scan(&b.client, &request, &progress).await.unwrap();
+        let got: Vec<&str> = listing.files.iter().map(|f| f.name.as_str()).collect();
+        let mut expected: Vec<&str> = names.iter().map(String::as_str).filter(|n| n.starts_with(prefix.trim_start_matches("gs://bucket/"))).collect();
+        expected.sort();
+        assert_eq!(got.len(), want, "{prefix}");
+        assert_eq!(got, expected, "{prefix}");
+        assert_eq!(progress.done.load(std::sync::atomic::Ordering::Relaxed), want as u64, "{prefix}: each object counted once");
+        assert!(!listing.truncated);
+    }
+    // Capped.
+    let request: CatalogRequest = serde_json::from_value(serde_json::json!({ "gcs_prefix": "gs://bucket/many/", "kinds": ["images"], "max_results": 5 })).unwrap();
+    let listing = catalog::scan(&b.client, &request, &OpProgress::default()).await.unwrap();
+    assert_eq!((listing.files.len(), listing.truncated), (5, true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopening_uses_the_files_listed_before() {
+    let Some(b) = Bucket::new().await else { return };
+    let spec = ReviewSpec { name: "t".into(), images: ImageSource::Prefix { gcs_prefix: "gs://bucket/survey/".into() }, sets: vec![set("gs://bucket/survey/annotations/coco_rel.json")], sites: None, join: Default::default() };
+    let (first, _, listed) = load::open_with(Some(&b.client), &spec, None, None, b.cache.path(), &OpProgress::default()).await.unwrap();
+    let pictures = |r: &Review| r.images.iter().filter(|i| i.object.as_ref().is_some_and(|o| o.verified)).count();
+    assert_eq!(pictures(&first), 3);
+    assert_eq!(listed.objects.len(), 3);
+
+    // A new picture, one gone, one replaced.
+    let http = GcsClient::http_client();
+    let upload = |name: &str, data: Vec<u8>| http.post(format!("{}/upload/storage/v1/b/bucket/o?uploadType=media&name={}", b._emulator.base, jetstream_transfer::gcs::encode(name))).body(data).send();
+    upload("survey/site3/img_004.jpg", jpeg(8, 8)).await.unwrap().error_for_status().unwrap();
+    upload("survey/site1/img_002.jpg", jpeg(16, 16)).await.unwrap().error_for_status().unwrap();
+    http.delete(format!("{}/storage/v1/b/bucket/o/{}", b._emulator.base, jetstream_transfer::gcs::encode("survey/site2/img_003.png"))).send().await.unwrap().error_for_status().unwrap();
+
+    // Opened with what was listed: storage isn't listed again.
+    let progress = OpProgress::default();
+    let (again, _, used) = load::open_with(Some(&b.client), &spec, None, Some(listed.clone()), b.cache.path(), &progress).await.unwrap();
+    assert_eq!(pictures(&again), 3);
+    assert_eq!(used.listed_at, listed.listed_at);
+    assert_eq!(again.join.sets[0].suffix, 2);
+
+    // Checking storage finds what changed.
+    let fresh = load::list_images(Some(&b.client), &spec, &[], &OpProgress::default()).await.unwrap();
+    let changes = load::StorageChanges::between(&listed, &fresh);
+    assert_eq!((changes.added, changes.removed, changes.changed), (1, 1, 1), "{changes:?}");
+    assert!(changes.any());
+    let (updated, _, _) = load::open_with(Some(&b.client), &spec, None, Some(fresh), b.cache.path(), &OpProgress::default()).await.unwrap();
+    assert_eq!(pictures(&updated), 3);
+    assert!(updated.images.iter().any(|i| i.key == "survey/site3/img_004.jpg"));
+
+    // A listing of other images isn't used.
+    let other = ReviewSpec { images: ImageSource::Prefix { gcs_prefix: "gs://bucket/yolo/images/".into() }, ..spec.clone() };
+    let (r, _, used) = load::open_with(Some(&b.client), &other, None, Some(listed), b.cache.path(), &OpProgress::default()).await.unwrap();
+    assert_eq!(pictures(&r), 2);
+    assert_eq!(used.source, load::listing_key(&other));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn viame_csv_for_images_and_a_video() {
+    let Some(b) = Bucket::new().await else { return };
+    let http = GcsClient::http_client();
+    let upload = |name: &str, data: Vec<u8>| http.post(format!("{}/upload/storage/v1/b/bucket/o?uploadType=media&name={}", b._emulator.base, jetstream_transfer::gcs::encode(name))).body(data).send();
+    let tracks = "# 1: Detection or Track-id,2: Video or Image Identifier,3: Unique Frame Identifier,4-7: Img-bbox(TL_x,TL_y,BR_x,BR_y),8: Detection or Length Confidence,9: Target Length (0 or -1 if invalid),10-11+: Repeated Species,Confidence Pairs or Attributes\n# metadata,fps: 10\n1,00:00:00.000000,0,1,2,11,12,1,-1,fish,1\n1,00:00:00.100000,1,2,3,12,13,1,-1,fish,1\n";
+    let dets = "0,img_0001.png,0,4,4,14,14,0.81,-1,fish,0.81\n1,img_0002.png,1,1,1,6,6,0.3,-1,crab,0.3\n";
+    for (name, data) in [("dive/clip.mp4", b"not really a video".to_vec()), ("dive/annotations/clip_tracks.csv", tracks.as_bytes().to_vec()), ("dive/frames/img_0001.png", png(16, 16)), ("dive/frames/img_0002.png", png(16, 16)), ("dive/annotations/detections.csv", dets.as_bytes().to_vec())] {
+        upload(name, data).await.unwrap().error_for_status().unwrap();
+    }
+    let sniffed = load::sniff_source(Some(&b.client), "gs://bucket/dive/annotations/detections.csv").await.unwrap();
+    assert_eq!((sniffed.format, sniffed.predictions), (Format::ViameCsv, true));
+    let sniffed = load::sniff_source(Some(&b.client), "gs://bucket/dive/annotations/clip_tracks.csv").await.unwrap();
+    assert_eq!((sniffed.format, sniffed.predictions), (Format::ViameCsv, false));
+
+    // The folder chosen: the times go with the video the file is named after.
+    let r = b.open(ImageSource::Prefix { gcs_prefix: "gs://bucket/dive/".into() }, vec![set("gs://bucket/dive/annotations/clip_tracks.csv"), predictions("gs://bucket/dive/annotations/detections.csv")]).await;
+    assert_eq!(r.join.sets.iter().map(|s| s.missing).collect::<Vec<_>>(), vec![0, 0], "{:?}", r.join);
+    assert_eq!(r.join.sets[0].frames, 2);
+    assert!(r.images.iter().any(|i| i.key == "dive/clip.mp4#1"), "{:?}", r.images.iter().map(|i| &i.key).collect::<Vec<_>>());
+    assert_eq!(r.sets[1].anns.len(), 2);
+
+    // No folder chosen: the files next to the labels.
+    let r = b.open(ImageSource::None, vec![set("gs://bucket/dive/annotations/clip_tracks.csv")]).await;
+    assert_eq!(r.join.sets[0].missing, 0, "{:?} {:?}", r.join, r.warnings);
+}

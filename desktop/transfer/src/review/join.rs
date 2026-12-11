@@ -314,8 +314,17 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
     let root = bucket_of(opts.root.trim()).map(|(b, p)| (b.to_string(), p.trim_end_matches('/').to_string()));
 
     let first_bucket = images.iter().find_map(|i| i.object.as_ref().map(|o| o.bucket.clone()));
+    // The only video in storage, for VIAME rows that give a time but no video name.
+    let only_video = {
+        let mut v = index.paths.iter().enumerate().filter(|(_, p)| is_video_name(p));
+        match (v.next(), v.next()) {
+            (Some((i, _)), None) => Some(i as u32),
+            _ => None,
+        }
+    };
     for (si, set) in sets.iter_mut().enumerate() {
         let yolo = set.format == Format::Yolo;
+        let viame = set.format == Format::ViameCsv;
         // The label file's folder, when it's in the images' bucket.
         let near = bucket_of(set.source.trim()).filter(|(b, _)| Some(*b) == first_bucket.as_deref()).map(|(_, p)| if p.ends_with('/') { p.to_string() } else { p.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default() });
         let mut unmatched_kept = 0;
@@ -323,9 +332,14 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
         let mut seen = vec![false; images.len()];
         let videos: HashMap<super::Id, (String, Option<f64>)> = set.videos.iter().map(|(id, n, fps)| (id.clone(), (n.clone(), *fps))).collect();
         for rec in set.records.iter_mut() {
-            let path = clean(&rec.file_name, opts);
+            // A VIAME frame row's identifier is a time, not a file: it's known by its video and frame.
+            let viame_frame = viame && rec.video_id.is_some() && !is_video_name(rec.file_name.trim());
+            let path = match rec.video_id.as_ref().and_then(|v| videos.get(v)) {
+                Some((vname, _)) if viame_frame => format!("{vname} · frame {}", rec.frame_index.unwrap_or(0)),
+                _ => clean(&rec.file_name, opts),
+            };
             let lookup = if yolo { super::yolo::image_path_for(&path) } else { path.clone() };
-            let mut hit = if labels_only { Hit::None } else { index.find(&lookup, yolo, near.as_deref()) };
+            let mut hit = if labels_only || viame_frame { Hit::None } else { index.find(&lookup, yolo, near.as_deref()) };
             // A frame of a video: by frame number on a record naming the video, or `<video>_<n>`.
             let mut frame: Option<(u32, u32)> = None;
             if !labels_only {
@@ -337,9 +351,14 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
                         // kwcoco: the record's video, by name, at its frame index.
                         let named = rec.video_id.as_ref().and_then(|v| videos.get(v)).filter(|(name, _)| !name.is_empty()).zip(rec.frame_index);
                         if let Some(((vname, _), n)) = named {
-                            match index.find(&clean(vname, opts), false, near.as_deref()) {
+                            let vpath = clean(vname, opts);
+                            match index.find(&vpath, false, near.as_deref()) {
                                 Hit::Exact(v) | Hit::Suffix(v) | Hit::Basename(v) | Hit::Stem(v) if is_video_name(&index.paths[v as usize]) => frame = Some((v, n)),
-                                _ => {}
+                                // A name without its extension ("clip" for clip.mp4).
+                                _ => frame = index.video(&vpath, stem(&vpath)).map(|v| (v, n)),
+                            }
+                            if frame.is_none() && viame {
+                                frame = only_video.map(|v| (v, n));
                             }
                         }
                         if frame.is_none() {
@@ -395,7 +414,7 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
                     }
                     Hit::None => {
                         // Labels only: resolve against the record's own gs:// URI or the root.
-                        let obj = if labels_only {
+                        let obj = if labels_only && !viame_frame {
                             let named = super::load::gs_uri(&rec.file_name);
                             if let Some((b, p)) = named.as_deref().and_then(bucket_of) {
                                 Some(Obj { bucket: b.to_string(), path: p.to_string(), ..Default::default() })
@@ -409,7 +428,7 @@ pub fn join(objects: Vec<Obj>, groups: &HashMap<String, String>, sets: &mut [Lab
                             stats.missing += 1;
                             if unmatched_kept < UNMATCHED_KEPT {
                                 unmatched_kept += 1;
-                                report.unmatched.push(Unmatched { set: si, record: rec.file_name.clone(), nearest: if labels_only { None } else { index.closest(&lookup).and_then(|i| images[i as usize].object.as_ref()).map(Obj::uri) } });
+                                report.unmatched.push(Unmatched { set: si, record: if viame_frame { path.clone() } else { rec.file_name.clone() }, nearest: if labels_only { None } else { index.closest(&lookup).and_then(|i| images[i as usize].object.as_ref()).map(Obj::uri) } });
                             }
                         } else {
                             stats.exact += 1;

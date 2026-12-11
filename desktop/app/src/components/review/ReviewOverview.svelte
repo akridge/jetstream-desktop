@@ -18,7 +18,8 @@
   import { newOpId, reviewTracked, cancelCloudOp } from '../../lib/platform.js';
   import { app } from '../../lib/state.svelte.js';
   import { FORMAT_NAMES, classColor, n, pct, plural } from '../../lib/review.js';
-  import { bytes } from '../../lib/format.js';
+  import { bytes, relativeTime } from '../../lib/format.js';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import { saveReport } from '../../lib/reviewReport.js';
 
   let { ongo } = $props();
@@ -56,6 +57,13 @@
     return { sets, noImages, unmatched, examples: o.join.examples || [], sameName: sameName.length > 0 };
   });
   const baseName = (p) => String(p).split(/[\\/]/).pop();
+
+  /** Storage since the files were listed (checked in the background on reopening). */
+  let listedAt = $derived(session.opened?.listing?.listed_at ? new Date(session.opened.listing.listed_at * 1000).toISOString() : null);
+  let storageChanges = $derived(session.storage?.changes && session.storage.changes.added + session.storage.changes.removed + session.storage.changes.changed > 0 ? session.storage.changes : null);
+  function changeWords(c) {
+    return [c.added && `${n(c.added)} new`, c.removed && `${n(c.removed)} gone`, c.changed && `${n(c.changed)} changed`].filter(Boolean).join(', ');
+  }
 
   function browse(patch) {
     session.query = { ...session.query, ...patch };
@@ -121,12 +129,20 @@
         <ul class="mono small">{#each poor.examples.slice(0, 4) as e (e)}<li class="truncate" title={e}>{e}</li>{/each}</ul>
       {/if}
       <ul class="small tips">
-        {#if poor.noImages || !poor.examples.length}<li>No pictures were found where JetStream looked. In Sources, choose the bucket folder (or list of images) that holds them.</li>{/if}
+        {#if poor.noImages || !poor.examples.length}<li>No pictures were found where JetStream looked. In Sources, choose the bucket folder (or list of files) that holds them.</li>{/if}
         {#if poor.sameName}<li>The names are the same file in another folder: check the image folder in Sources is the one these labels were made from, or set the folder the label paths are relative to (Sources › Matching names).</li>{/if}
         {#if poor.unmatched.length && !poor.sameName}<li>Names are matched by path, then file name, then the name without its extension, then the image number (12 matches 000012.jpg). Images renamed since labelling can't be matched by name.</li>{/if}
         {#if poor.sets.some((j) => j.ambiguous)}<li>Records that match several files: set “Remove from the start of label paths” so more of the path is compared.</li>{/if}
       </ul>
       <button class="btn sm" onclick={() => (session.sources = { spec: session.opened.spec, id: session.id })}>Change sources…</button>
+    </div>
+  {/if}
+
+  {#if storageChanges}
+    <div class="card changed" role="status">
+      <RefreshCw size={16} />
+      <span class="grow">Storage has changed since these files were listed: {changeWords(storageChanges)}.</span>
+      <button class="btn sm primary" onclick={() => session.update()}>Update the review</button>
     </div>
   {/if}
 
@@ -326,6 +342,13 @@
     <p class="small joinline">
       Storage: {plural(o.join.storage_images, 'picture')}{o.join.storage_videos ? `, ${plural(o.join.storage_videos, 'video')}` : ''}.
       {#if o.join.unlabeled && o.sets.length}<button class="link" onclick={() => browse({ labels: 'unlabeled' })}>{n(o.join.unlabeled)} not in the ground truth</button>{/if}
+      {#if listedAt}
+        <span class="muted">Files listed {relativeTime(listedAt)}.</span>
+        {#if session.storage?.opId}<span class="muted">Checking storage for changes…</span>
+        {:else if session.storage?.error}<span class="muted">Couldn't check storage: {session.storage.error}</span>
+        {:else if session.storage?.changes && !storageChanges}<span class="muted">Storage hasn't changed.</span>
+        {:else if !storageChanges}<button class="link" onclick={() => session.checkStorage()}>Check for changes</button>{/if}
+      {/if}
     </p>
     {#if o.join.sets.length}
       <table>
@@ -484,6 +507,13 @@
   }
   .grow {
     flex: 1;
+  }
+  .changed {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
   }
   .matching {
     padding: 12px 14px;

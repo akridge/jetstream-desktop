@@ -61,6 +61,7 @@ pub fn format_name(format: Format) -> &'static str {
         Format::Kwcoco => "kwcoco",
         Format::CocoResults => "coco_results",
         Format::Yolo => "yolo",
+        Format::ViameCsv => "viame_csv",
         Format::Oasis => "oasis",
         Format::Sites => "sites",
         Format::Unknown => "unknown",
@@ -71,7 +72,7 @@ pub fn format_name(format: Format) -> &'static str {
 pub fn set_stem(set: &LabelSet) -> String {
     let base = super::basename(set.source.trim_end_matches(['/', '\\']));
     let mut stem = base.to_string();
-    for ext in [".json", ".kwcoco", ".mscoco", ".yaml", ".yml"] {
+    for ext in [".json", ".csv", ".kwcoco", ".mscoco", ".yaml", ".yml"] {
         if stem.to_ascii_lowercase().ends_with(ext) && stem.len() > ext.len() {
             stem.truncate(stem.len() - ext.len());
         }
@@ -85,12 +86,13 @@ pub fn set_stem(set: &LabelSet) -> String {
     }
 }
 
-/// `instances.v3.json`, `train.v3.kwcoco.json`, `results.v3.json`, or the folder `labels.v3`.
+/// `instances.v3.json`, `train.v3.kwcoco.json`, `results.v3.json`, `tracks.v3.csv`, or the folder `labels.v3`.
 pub fn version_name(set: &LabelSet, format: Format, n: u32) -> String {
     let stem = set_stem(set);
     match format {
         Format::Kwcoco => format!("{stem}.v{n}.kwcoco.json"),
         Format::Yolo => format!("{stem}.v{n}"),
+        Format::ViameCsv => format!("{stem}.v{n}.csv"),
         _ => format!("{stem}.v{n}.json"),
     }
 }
@@ -198,6 +200,13 @@ pub fn write_version(review: &Review, req: &VersionRequest, dir: &Path, n: u32) 
             bytes += written.yaml.len() as u64;
             std::fs::rename(&tmp, &path)?;
             Ok(Written { path, folder: true, name, images: written.files.len(), labels, no_size: written.no_size, bytes })
+        }
+        Format::ViameCsv => {
+            let (text, images, labels, no_size) = super::viame::write(review, req.set, &opts)?;
+            let tmp = dir.join(format!(".{name}.part"));
+            std::fs::write(&tmp, &text).with_context(|| format!("could not write {}", tmp.display()))?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(Written { path, folder: false, name, images, labels, no_size, bytes: text.len() as u64 })
         }
         other => bail!("Can't write labels as {}", format_name(other)),
     }

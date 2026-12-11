@@ -37,7 +37,7 @@
     ['evaluate', 'Evaluate'],
     ['versions', 'Versions'],
   ];
-  const STAGES = { 1: 'Listing the images', 2: 'Reading the label files', 3: 'Matching names' };
+  const STAGES = { 1: 'Listing the files', 2: 'Reading the label files', 3: 'Matching names' };
 
   let confirmDelete = $state(null);
 
@@ -125,6 +125,7 @@
       </div>
       <button class="btn" onclick={() => session.stopOpening()}><Square size={14} />Stop</button>
     </div>
+    <p class="hint">You can use the rest of JetStream meanwhile: you'll be told when it's open.</p>
   {:else if session.opened}
     <header class="view-head open">
       <div class="titles">
@@ -177,11 +178,16 @@
     <header class="view-head">
       <div>
         <h1>Dataset review</h1>
-        <p class="sub">Look through images in a bucket with their labels and a model's predictions drawn on top, find problems, correct boxes and outlines, compare the model with the ground truth, and save the corrected labels as a new version. COCO, kwcoco, COCO results and YOLO; pictures and videos.</p>
+        <p class="sub">Look through images in a bucket with their labels and a model's predictions drawn on top, find problems, correct boxes and outlines, compare the model with the ground truth, and save the corrected labels as a new version. COCO, kwcoco, COCO results, YOLO and VIAME CSV; pictures and videos.</p>
       </div>
     </header>
 
-    {#if session.error}<div class="card error">{session.error}</div>{/if}
+    {#if session.error}
+      <div class="card error failed">
+        <span class="grow">{session.error}</span>
+        {#if session.failed}<button class="btn sm" onclick={() => (session.sources = { spec: session.failed.spec, id: session.failed.id, error: session.error })}>Change sources…</button>{/if}
+      </div>
+    {/if}
 
     <div class="start">
       <button class="card new" onclick={() => (session.sources = { spec: null, id: null })}>
@@ -230,7 +236,7 @@
 {/if}
 
 {#if session.sources}
-  <SourcesSheet initial={session.sources.spec} id={session.sources.id} catalogOp={session.sources.catalogOp} onclose={closeSources} />
+  <SourcesSheet initial={session.sources?.spec} id={session.sources?.id} catalogOp={session.sources?.catalogOp} failure={session.sources?.error || ''} onclose={closeSources} />
 {/if}
 
 <style>
@@ -324,6 +330,12 @@
   .error {
     color: var(--danger);
     margin-bottom: 14px;
+  }
+  .error.failed {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    overflow-wrap: anywhere;
   }
   .opening {
     display: flex;

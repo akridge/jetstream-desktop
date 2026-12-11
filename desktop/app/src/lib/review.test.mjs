@@ -81,6 +81,10 @@ test('paths, media URLs and new label sets', () => {
   assert.equal(preds.role, 'predictions');
   assert.equal(setFromPath('C:\\data\\train.kwcoco.json', { format: 'unknown' }).format, null);
   assert.equal(setFromPath('C:\\data\\train.kwcoco.json', null).name, 'train');
+  // VIAME CSV: a model's boxes (scores below 1) are predictions whatever the file is called.
+  const dive = setFromPath('gs://b/dive/annotations/clip_tracks.csv', { format: 'viame_csv', predictions: true });
+  assert.deepEqual([dive.name, dive.role, dive.format], ['clip_tracks', 'predictions', 'viame_csv']);
+  assert.equal(setFromPath('gs://b/dive/clip.csv', { format: 'viame_csv' }).role, 'ground_truth');
 });
 
 test('bucket links people paste become gs:// paths', () => {

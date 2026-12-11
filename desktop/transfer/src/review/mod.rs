@@ -24,6 +24,7 @@ pub mod sites;
 pub mod sniff;
 pub mod stats;
 pub mod store;
+pub mod viame;
 pub mod yolo;
 
 use std::collections::HashMap;
@@ -49,6 +50,8 @@ pub enum Format {
     Kwcoco,
     CocoResults,
     Yolo,
+    /// VIAME / DIVE CSV: boxes and tracks, one row per box.
+    ViameCsv,
     Oasis,
     Sites,
     Unknown,

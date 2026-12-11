@@ -1,7 +1,7 @@
 <script>
   // Choose what to review: where the images are (a bucket folder, a catalog, a Catalogs listing,
   // or only the label files' own paths), the label files (ground truth and model predictions:
-  // COCO, kwcoco, COCO results, YOLO), and an optional site table for the map. Files are
+  // COCO, kwcoco, COCO results, YOLO, VIAME CSV), and an optional site table for the map. Files are
   // recognised as they're added. The same images and label files resume the same review.
   import ScanSearch from '@lucide/svelte/icons/scan-search';
   import FilePlus from '@lucide/svelte/icons/file-plus';
@@ -19,7 +19,8 @@
   import { bytes } from '../../lib/format.js';
 
   /** `initial`: a spec (or part of one) to start from; `id`: the open review whose sources change. */
-  let { initial = null, id = null, catalogOp = null, onclose } = $props();
+  /** `failure`: why these sources didn't open last time (opened in the background). */
+  let { initial = null, id = null, catalogOp = null, failure = '', onclose } = $props();
 
   const start = untrack(() => initial) || {};
   const startImages = start.images || { kind: 'prefix', gcs_prefix: '' };
@@ -44,7 +45,7 @@
   let stripPrefix = $state(start.join?.strip_prefix || '');
   let root = $state(start.join?.root || '');
   let gsPath = $state('');
-  let error = $state('');
+  let error = $state(untrack(() => failure));
   let found = $state(null);
   let finding = $state(false);
 
@@ -118,7 +119,7 @@
     found = null;
   }
 
-  /** A list of images (JSON, text or CSV) typed in where the folder goes. */
+  /** A list of files (JSON, text or CSV) typed in where the folder goes. */
   let prefixIsList = $derived(kind === 'prefix' && /\.(json|jsonl|txt|csv|tsv)\/?$/i.test(gs(prefix)));
 
   function spec() {
@@ -154,9 +155,11 @@
     return '';
   });
 
-  /** Opening: the sheet stays up with its progress, and with the reason if it fails. */
+  /** Opening: the sheet stays up with its progress, and with the reason if it fails. Closed
+   * meanwhile, the opening goes on in the background (the review page shows its progress). */
   let busy = $state(false);
-  const STAGES = { 1: 'Listing the images', 2: 'Reading the label files', 3: 'Matching names to images' };
+  let hidden = false;
+  const STAGES = { 1: 'Listing the files', 2: 'Reading the label files', 3: 'Matching names to files' };
   let tick = $derived(busy ? session.opening?.tick : null);
   let fraction = $derived(tick?.total ? tick.done / tick.total : null);
   const count = (v) => Number(v || 0).toLocaleString();
@@ -166,25 +169,36 @@
     error = '';
     busy = true;
     const useListing = kind === 'listing';
+    // Read now: the sheet may be closed (and its props gone) before the review is open.
+    const handed = catalogOp;
     let result;
     try {
-      result = await session.open({ spec: spec(), id, catalogOp: useListing ? catalogOp : null, quiet: true });
+      result = await session.open({ spec: spec(), id, catalogOp: useListing ? handed : null, quiet: true });
     } finally {
       busy = false;
     }
-    if (result.ok) {
-      // A Catalogs listing not used is let go (session.open lets go of one it used).
-      if (catalogOp && !useListing) catalogDiscard(catalogOp);
+    // A Catalogs listing not used is let go (session.open lets go of one it used).
+    if (result.ok && handed && !useListing) catalogDiscard(handed);
+    if (hidden) return;
+    if (result.ok) onclose?.({ submitted: true });
+    else if (!result.stopped) error = result.error;
+  }
+
+  /** Closed while opening: carry on in the background. */
+  function close(result) {
+    if (busy) {
+      hidden = true;
+      session.toBackground();
       onclose?.({ submitted: true });
-    } else if (!result.stopped) {
-      error = result.error;
+    } else {
+      onclose?.(result);
     }
   }
 
   const ROLE_NAMES = { ground_truth: 'Ground truth', predictions: 'Predictions' };
 </script>
 
-<Sheet title={id ? 'Change sources' : 'New dataset review'} width={760} locked={busy} {onclose}>
+<Sheet title={id ? 'Change sources' : 'New dataset review'} width={760} onclose={close}>
   {#snippet icon()}<ScanSearch size={20} />{/snippet}
 
   <div class="field">
@@ -193,26 +207,26 @@
   </div>
 
   <fieldset>
-    <legend class="label">Images</legend>
+    <legend class="label">Files to review</legend>
     <div class="seg" role="radiogroup">
       <label><input type="radio" bind:group={kind} value="prefix" /> Bucket folder</label>
-      <label><input type="radio" bind:group={kind} value="catalog" /> List of images</label>
+      <label><input type="radio" bind:group={kind} value="catalog" /> List of files</label>
       {#if listing}<label><input type="radio" bind:group={kind} value="listing" /> From Catalogs</label>{/if}
       {#if uris}<label><input type="radio" bind:group={kind} value="uris" /> Saved list</label>{/if}
       <label><input type="radio" bind:group={kind} value="none" /> Named by the labels</label>
     </div>
     {#if kind === 'prefix'}
       <div class="row">
-        <input class="input mono" placeholder="gs://bucket/folder/" bind:value={prefix} aria-label="Images folder" />
+        <input class="input mono" placeholder="gs://bucket/folder/" bind:value={prefix} aria-label="Folder of images and videos" />
         <button class="btn" type="button" onclick={discover} disabled={finding || !prefix.trim()} title="Look for label files, catalogs and site tables in this folder"><Search size={15} />{finding ? 'Looking…' : 'Find label files here'}</button>
       </div>
-      <p class="hint">{prefixIsList ? 'That’s a file: it’s read as a list of images (gs:// paths).' : 'Every image and video under this folder (and its subfolders).'}</p>
+      <p class="hint">{prefixIsList ? 'That’s a file: it’s read as a list of files (gs:// paths of images and videos).' : 'Every image and video under this folder (and its subfolders).'}</p>
     {:else if kind === 'catalog'}
       <div class="row">
-        <input class="input mono" placeholder="gs://bucket/images.json or a file on this computer" bind:value={catalogPath} aria-label="List of images" />
+        <input class="input mono" placeholder="gs://bucket/files.json or a file on this computer" bind:value={catalogPath} aria-label="List of files" />
         <button class="btn" type="button" onclick={async () => { const p = await pickLabelFiles({ multiple: false }); if (p?.[0]) catalogPath = p[0]; }}>Choose…</button>
       </div>
-      <p class="hint">A list of images in a bucket: JSON with gs:// paths (a plain list, objects with a path field, or an OASIS catalog grouped by site), or a text or CSV file with gs:// paths.</p>
+      <p class="hint">A list of the images and videos to review, in a bucket: JSON with gs:// paths (a plain list, objects with a path field, or an OASIS catalog grouped by site), or a text or CSV file with gs:// paths.</p>
     {:else if kind === 'listing'}
       <p class="hint">The listing built in Catalogs: <span class="mono">{listing.gcs_prefix}</span>. Opened again later, the folder is listed afresh.</p>
     {:else if kind === 'uris'}
@@ -264,7 +278,7 @@
               </select>
               <select class="input" bind:value={s.format} aria-label="Format">
                 <option value={null}>Format…</option>
-                {#each ['coco', 'kwcoco', 'coco_results', 'yolo'] as f (f)}<option value={f}>{FORMAT_NAMES[f]}</option>{/each}
+                {#each ['coco', 'kwcoco', 'coco_results', 'yolo', 'viame_csv'] as f (f)}<option value={f}>{FORMAT_NAMES[f]}</option>{/each}
               </select>
               <button class="btn sm icon ghost" onclick={() => sets.splice(i, 1)} title="Remove" aria-label="Remove"><Trash size={15} /></button>
             </div>
@@ -308,7 +322,7 @@
         {/each}
       </div>
     {:else}
-      <p class="hint">Add COCO, kwcoco or YOLO labels, or a model's predictions (COCO results, or boxes listed with their image file names). Images are matched by name: full path, then the end of the path, then the file name, then the name without its extension or the image number.</p>
+      <p class="hint">Add COCO, kwcoco, YOLO or VIAME CSV labels, or a model's predictions (COCO results, VIAME CSV, or boxes listed with their file names). Files are matched by name: full path, then the end of the path, then the file name, then the name without its extension or the image number; VIAME rows that give a time go with the video the CSV is named after.</p>
     {/if}
     <div class="row">
       <button class="btn sm" onclick={() => addFiles(false)}><FilePlus size={15} />Files…</button>
@@ -383,9 +397,10 @@
         <ProgressBar value={fraction == null ? 0 : fraction * 100} indeterminate={fraction == null} />
       </div>
       <button class="btn" onclick={() => session.stopOpening()}><Square size={14} />Stop</button>
+      <button class="btn primary" onclick={() => close()} title="Close this and keep opening: the review page shows how far it got">Continue in background</button>
     {:else}
       {#if problem}<span class="hint grow">{problem}</span>{:else}<span class="grow"></span>{/if}
-      <button class="btn ghost" onclick={() => onclose?.()}>Cancel</button>
+      <button class="btn ghost" onclick={() => close()}>Cancel</button>
       <button class="btn primary" disabled={!!problem} onclick={submit}>{error ? 'Try again' : id ? 'Reopen' : 'Open review'}</button>
     {/if}
   {/snippet}

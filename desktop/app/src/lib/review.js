@@ -217,7 +217,8 @@ export const FORMAT_NAMES = {
   kwcoco: 'kwcoco',
   coco_results: 'Predictions (COCO results, boxes per file)',
   yolo: 'YOLO',
-  oasis: 'Image catalog',
+  viame_csv: 'VIAME CSV (DIVE)',
+  oasis: 'List of files',
   sites: 'Site table',
   unknown: 'Unknown',
 };
@@ -292,7 +293,7 @@ export const plural = (count, one, many = `${one}s`) => `${n(count)} ${count ===
 
 /** A review spec's label set entry from a path and what sniffing said. */
 export function setFromPath(path, sniffed, index = 0) {
-  const name = (path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || `labels ${index + 1}`).replace(/\.(kwcoco\.)?json$/i, '');
-  const predictions = sniffed?.format === 'coco_results' || /pred|result|detect|infer|model|run/i.test(path);
+  const name = (path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || `labels ${index + 1}`).replace(/\.((kwcoco\.)?json|csv)$/i, '');
+  const predictions = sniffed?.predictions || sniffed?.format === 'coco_results' || /pred|result|detect|infer|model|run/i.test(path);
   return { name, role: predictions ? 'predictions' : 'ground_truth', path, format: sniffed?.format && !['unknown', 'oasis', 'sites'].includes(sniffed.format) ? sniffed.format : null, label_space: 'auto' };
 }

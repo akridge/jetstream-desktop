@@ -460,9 +460,69 @@ impl Filters {
 
 pub const LIST_FIELDS: &str = "name,size,contentType,storageClass,crc32c,md5Hash,generation,timeCreated,metadata";
 
+/// Folders listed side by side.
+const LIST_PARALLEL: usize = 8;
+/// Folder levels looked into to find folders to list side by side.
+const SPLIT_LEVELS: usize = 3;
+/// More folders than this at a level: list the level above whole (many small folders are
+/// slower one by one than in one listing).
+const SPLIT_MAX_FOLDERS: usize = 64;
+
+/// One folder level, all pages: (objects directly in it, its subfolders).
+async fn list_level_all(client: &GcsClient, bucket: &str, prefix: &str, progress: &OpProgress) -> Result<(Vec<FileRow>, Vec<String>)> {
+    let (mut rows, mut folders, mut token) = (Vec::new(), Vec::new(), None::<String>);
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        let (items, prefixes, next) = client.list_level(bucket, prefix, token.as_deref(), LIST_FIELDS).await?;
+        rows.extend(items.iter().filter_map(FileRow::from_raw));
+        folders.extend(prefixes);
+        match next {
+            Some(t) => token = Some(t),
+            None => return Ok((rows, folders)),
+        }
+    }
+}
+
+/// Everything under `prefix`, kept by the filters, until `kept` reaches `cap`.
+async fn list_all(client: &GcsClient, bucket: &str, prefix: &str, filters: &Filters, cap: usize, kept: &std::sync::atomic::AtomicUsize, progress: &OpProgress) -> Result<(Vec<FileRow>, u64)> {
+    let (mut files, mut listed, mut token) = (Vec::new(), 0u64, None::<String>);
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        if kept.load(Ordering::Relaxed) >= cap {
+            return Ok((files, listed));
+        }
+        let (page, next) = client.list_raw(bucket, prefix, token.as_deref(), LIST_FIELDS, false).await?;
+        for raw in &page {
+            let Some(row) = FileRow::from_raw(raw) else { continue };
+            listed += 1;
+            progress.done.fetch_add(1, Ordering::Relaxed);
+            if !filters.keep(&row.name) {
+                progress.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            progress.bytes.fetch_add(row.size, Ordering::Relaxed);
+            files.push(row);
+            kept.fetch_add(1, Ordering::Relaxed);
+        }
+        match next {
+            Some(next) => token = Some(next),
+            None => return Ok((files, listed)),
+        }
+    }
+}
+
 /// List gs://bucket/prefix and keep the files that pass the filters. `progress.done` counts
 /// objects looked at, `progress.skipped` the ones filtered out, `progress.bytes` the bytes kept.
+///
+/// The folders under the prefix (up to three levels down) are listed side by side, eight at a
+/// time, which is several times faster than one listing for data kept in folders. Files come
+/// back sorted by name, as one listing gives them.
 pub async fn scan(client: &GcsClient, request: &CatalogRequest, progress: &OpProgress) -> Result<Listing> {
+    use futures::stream::{self, StreamExt, TryStreamExt};
     let gcs_prefix = request.normalized_prefix()?;
     let exts = request.extensions_used()?;
     let rest = &gcs_prefix[5..];
@@ -474,33 +534,46 @@ pub async fn scan(client: &GcsClient, request: &CatalogRequest, progress: &OpPro
     let cap = if request.max_results == 0 { DEFAULT_MAX_RESULTS } else { request.max_results };
     let mut files = Vec::new();
     let mut listed = 0u64;
-    let mut truncated = false;
-    let mut token: Option<String> = None;
-    'pages: loop {
-        if progress.cancel.load(Ordering::Relaxed) {
-            bail!("stopped");
+    let kept = std::sync::atomic::AtomicUsize::new(0);
+    // Find folders to list side by side, taking the files met on the way.
+    let mut pending = vec![prefix.clone()];
+    for _ in 0..SPLIT_LEVELS {
+        if pending.len() >= LIST_PARALLEL {
+            break;
         }
-        let (page, next) = client.list_raw(&bucket, &prefix, token.as_deref(), LIST_FIELDS, false).await?;
-        for raw in &page {
-            let Some(row) = FileRow::from_raw(raw) else { continue };
-            listed += 1;
-            progress.done.fetch_add(1, Ordering::Relaxed);
-            if !filters.keep(&row.name) {
-                progress.skipped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            progress.bytes.fetch_add(row.size, Ordering::Relaxed);
-            files.push(row);
-            if files.len() >= cap {
-                truncated = true;
-                break 'pages;
-            }
+        let levels: Vec<(Vec<FileRow>, Vec<String>)> = stream::iter(pending.iter().cloned()).map(|p| { let bucket = &bucket; async move { list_level_all(client, bucket, &p, progress).await } }).buffered(LIST_PARALLEL).try_collect().await?;
+        let folders: usize = levels.iter().map(|(_, f)| f.len()).sum();
+        if folders > SPLIT_MAX_FOLDERS {
+            break;
         }
-        match next {
-            Some(next) => token = Some(next),
-            None => break,
+        pending = Vec::with_capacity(folders);
+        for (rows, subfolders) in levels {
+            for row in rows {
+                listed += 1;
+                progress.done.fetch_add(1, Ordering::Relaxed);
+                if filters.keep(&row.name) {
+                    progress.bytes.fetch_add(row.size, Ordering::Relaxed);
+                    kept.fetch_add(1, Ordering::Relaxed);
+                    files.push(row);
+                } else {
+                    progress.skipped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            pending.extend(subfolders);
+        }
+        if pending.is_empty() {
+            break;
         }
     }
+    let parts: Vec<(Vec<FileRow>, u64)> = stream::iter(pending).map(|p| { let (bucket, filters, kept) = (&bucket, &filters, &kept); async move { list_all(client, bucket, &p, filters, cap, kept, progress).await } }).buffer_unordered(LIST_PARALLEL).try_collect().await?;
+    for (rows, n) in parts {
+        files.extend(rows);
+        listed += n;
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    files.dedup_by(|a, b| a.name == b.name);
+    let truncated = files.len() >= cap && kept.load(Ordering::Relaxed) >= cap;
+    files.truncate(cap);
     Ok(Listing { gcs_prefix, bucket, files, listed, truncated, extensions_used: exts, request: request.clone() })
 }
 

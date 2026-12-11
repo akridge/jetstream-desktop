@@ -25,6 +25,7 @@ struct OpenReview {
     /// Problems, recomputed after edits when asked for.
     issues: Option<issues::Issues>,
     tiny_px: f32,
+    listing: ListingInfo,
 }
 
 impl OpenReview {
@@ -116,6 +117,45 @@ pub struct Opened {
     can_redo: bool,
     /// The sources it was opened from.
     spec: load::ReviewSpec,
+    /// When the images were listed, and whether that listing was kept from an earlier open.
+    listing: ListingInfo,
+}
+
+#[derive(Serialize, Clone, Copy, Default)]
+pub struct ListingInfo {
+    listed_at: u64,
+    saved: bool,
+}
+
+/// The listing kept with a review (its images, to open it again without listing them).
+fn listing_file(store: &store::Store) -> PathBuf {
+    store.dir().join("listing.json")
+}
+
+fn read_listing(store: &store::Store) -> Option<load::Listed> {
+    let bytes = std::fs::read(listing_file(store)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Keep `listed` with the review (written aside, then put in place).
+fn save_listing(dir: &std::path::Path, listed: &load::Listed) {
+    let path = dir.join("listing.json");
+    let part = dir.join("listing.json.part");
+    if let Ok(bytes) = serde_json::to_vec(listed) {
+        if std::fs::write(&part, bytes).is_ok() {
+            let _ = std::fs::rename(&part, &path);
+        }
+    }
+}
+
+impl OpenReview {
+    /// The open review as `review_open` reports it.
+    fn opened(&self, replayed: usize, replay_failed: Vec<String>, listing: ListingInfo) -> Result<Opened, String> {
+        let (applied, undone) = self.store.edit_counts().map_err(err)?;
+        let info = self.store.info().map_err(err)?;
+        let site_link = self.spec.sites.as_ref().map(|s| s.link.clone());
+        Ok(Opened { info, overview: stats::overview(&self.review), site_link, replayed, replay_failed, can_undo: applied > 0, can_redo: undone > 0, spec: self.spec.clone(), listing })
+    }
 }
 
 /// Open a review. With `spec`: new sources (or changed ones for review `id`); the same images
@@ -123,7 +163,17 @@ pub struct Opened {
 /// a Catalogs listing to use instead of listing the bucket again. Emits "cloud-op-progress"
 /// (stage 1 listing images, 2 reading labels, 3 matching).
 #[tauri::command]
-pub async fn review_open(app: AppHandle, op_id: String, spec: Option<serde_json::Value>, id: Option<String>, catalog_op: Option<String>) -> Result<Opened, String> {
+pub async fn review_open(app: AppHandle, op_id: String, spec: Option<serde_json::Value>, id: Option<String>, catalog_op: Option<String>, reload: Option<bool>) -> Result<Opened, String> {
+    // Already open (back from another tab): as it is, nothing read again.
+    if let (Some(id), None, false) = (&id, &spec, reload.unwrap_or(false)) {
+        let reviews = app.state::<Reviews>();
+        if let Ok(open) = reviews.get(id) {
+            let open = open.lock().unwrap();
+            // Not "saved": it was checked (or offered to be) when it was opened.
+            let listing = ListingInfo { saved: false, ..open.listing };
+            return open.opened(0, Vec::new(), listing);
+        }
+    }
     // In a task of its own, so a bug that stops it comes back as a message rather than an
     // answer that never arrives.
     match tauri::async_runtime::spawn(open_review(app, op_id, spec, id, catalog_op)).await {
@@ -175,11 +225,20 @@ async fn open_review(app: AppHandle, op_id: String, spec: Option<serde_json::Val
     let gcs = client(&core);
     let cache = data_dir().join("cache").join("review");
     let spec_for_open = spec.clone();
-    let loaded = track(&app, &core, &op_id, |progress| async move { load::open(gcs.as_ref(), &spec_for_open, listed.as_deref(), &cache, &progress).await.map_err(err) }).await;
-    let (mut opened, link) = match loaded {
+    // The images as listed last time, unless Catalogs hands over a new listing.
+    let known = if listed.is_some() { None } else { read_listing(&store) };
+    let known_at = known.as_ref().filter(|k| k.source == load::listing_key(&spec)).map(|k| k.listed_at);
+    let loaded = track(&app, &core, &op_id, |progress| async move { load::open_with(gcs.as_ref(), &spec_for_open, listed.as_deref(), known, &cache, &progress).await.map_err(err) }).await;
+    let (mut opened, link, used) = match loaded {
         Ok(done) => done,
         Err(e) => return Err(forget(store, e)),
     };
+    let listing = ListingInfo { listed_at: used.listed_at, saved: known_at.is_some() };
+    if known_at.is_none() {
+        let dir = store.dir().to_path_buf();
+        // Written while the review is used: it can be large.
+        tauri::async_runtime::spawn_blocking(move || save_listing(&dir, &used));
+    }
     // Sizes read earlier, then the corrections.
     let probes = store.probes().map_err(err)?;
     if !probes.is_empty() {
@@ -200,12 +259,28 @@ async fn open_review(app: AppHandle, op_id: String, spec: Option<serde_json::Val
     store.set_meta("fingerprint", &saved.fingerprint()).map_err(err)?;
     let labels: usize = opened.sets.iter().map(|s| s.live().count()).sum();
     store.touch(opened.images.len(), labels).map_err(err)?;
-    let (applied, undone) = store.edit_counts().map_err(err)?;
-    let info = store.info().map_err(err)?;
-    let overview = stats::overview(&opened);
-    let id = info.id.clone();
-    reviews.put(id, OpenReview { review: opened, store, spec: saved.clone(), issues: None, tiny_px: 4.0 });
-    Ok(Opened { info, overview, site_link: link, replayed, replay_failed, can_undo: applied > 0, can_redo: undone > 0, spec: saved })
+    let open = OpenReview { review: opened, store, spec: saved, issues: None, tiny_px: 4.0, listing };
+    let mut result = open.opened(replayed, replay_failed, listing)?;
+    result.site_link = link;
+    reviews.put(result.info.id.clone(), open);
+    Ok(result)
+}
+
+/// List the open review's images again and compare with the listing it was opened with. The
+/// new listing is kept for next time; `Update` (opening it again with reload) uses it.
+#[tauri::command]
+pub async fn review_check_storage(app: AppHandle, core: tauri::State<'_, Core>, reviews: tauri::State<'_, Reviews>, op_id: String, id: String) -> Result<load::StorageChanges, String> {
+    let (spec, sets, dir) = with(&reviews, &id, |o| {
+        // Only a review without an image source needs its label sets to know where to look.
+        let sets = if matches!(o.spec.images, load::ImageSource::None) { o.review.sets.clone() } else { Vec::new() };
+        Ok((o.spec.clone(), sets, o.store.dir().to_path_buf()))
+    })?;
+    let before: load::Listed = std::fs::read(dir.join("listing.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let gcs = client(&core);
+    let fresh = track(&app, &core, &op_id, |progress| async move { load::list_images(gcs.as_ref(), &spec, &sets, &progress).await.map_err(err) }).await?;
+    let changes = load::StorageChanges::between(&before, &fresh);
+    tauri::async_runtime::spawn_blocking(move || save_listing(&dir, &fresh)).await.map_err(err)?;
+    Ok(changes)
 }
 
 /// Saved reviews, most recent first.

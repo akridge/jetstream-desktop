@@ -456,7 +456,7 @@ async fn resolve_uris(client: Option<&GcsClient>, uris: &[String], groups: &BTre
                         progress.done.fetch_add(1, Ordering::Relaxed);
                         (folder, r)
                     })
-                    .buffer_unordered(8)
+                    .buffer_unordered(16)
                     .collect()
                     .await;
                 if progress.cancel.load(Ordering::Relaxed) {
@@ -712,7 +712,14 @@ pub async fn load_set(client: Option<&GcsClient>, spec: &SetSpec, sets: &[LabelS
             }
             super::yolo::read(files, names.as_ref(), spec.yolo_task, &spec.name, spec.role, &spec.path, &spec.path, review)?
         }
-        Format::Oasis => bail!("{} is an image catalog: choose it as the images instead", spec.path),
+        Format::ViameCsv => {
+            let bytes = read_bytes(client, &spec.path).await?;
+            let text = String::from_utf8_lossy(&bytes);
+            let set = tokio::task::block_in_place(|| super::viame::read(&text, &spec.name, spec.role, &spec.path, review))?;
+            progress.done.fetch_add(1, Ordering::Relaxed);
+            set
+        }
+        Format::Oasis => bail!("{} is a list of files: choose it as the files to review instead", spec.path),
         Format::Sites => bail!("{} is a site table: add it under Sites instead", spec.path),
         Format::Unknown => bail!("JetStream can't tell what {} is", spec.path),
     };
@@ -722,36 +729,129 @@ pub async fn load_set(client: Option<&GcsClient>, spec: &SetSpec, sets: &[LabelS
 
 /// Open a review from its spec. `listed`: a catalog listing already made (no listing again).
 pub async fn open(client: Option<&GcsClient>, spec: &ReviewSpec, listed: Option<&Listing>, cache: &Path, progress: &OpProgress) -> Result<(Review, Option<SiteLink>)> {
-    let (mut objects, groups, mut warnings) = load_images(client, &spec.images, listed, progress).await?;
+    let (review, link, _) = open_with(client, spec, listed, None, cache, progress).await?;
+    Ok((review, link))
+}
+
+/// The images found for a review's image source, kept with the review so that it opens again
+/// without listing the bucket (and is checked against the bucket afterwards).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Listed {
+    /// What was listed (`listing_key`).
+    pub source: String,
+    /// When, in seconds since 1970.
+    pub listed_at: u64,
+    pub objects: Vec<Obj>,
+    pub groups: HashMap<String, String>,
+    pub warnings: Vec<String>,
+}
+
+/// What a listing depends on: the image source, and without one the label files' places.
+pub fn listing_key(spec: &ReviewSpec) -> String {
+    let places = matches!(spec.images, ImageSource::None).then(|| (spec.sets.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), spec.join.root.trim()));
+    serde_json::to_string(&(&spec.images, places)).unwrap_or_default()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// What changed in storage between two listings of the same images.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct StorageChanges {
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+    pub listed_at: u64,
+}
+
+impl StorageChanges {
+    pub fn between(old: &Listed, new: &Listed) -> Self {
+        let before: HashMap<(&str, &str), &Obj> = old.objects.iter().filter(|o| o.verified).map(|o| ((o.bucket.as_str(), o.path.as_str()), o)).collect();
+        let mut out = StorageChanges { listed_at: new.listed_at, ..Default::default() };
+        let mut seen = 0;
+        for o in new.objects.iter().filter(|o| o.verified) {
+            match before.get(&(o.bucket.as_str(), o.path.as_str())) {
+                Some(b) => {
+                    seen += 1;
+                    if b.size != o.size || b.generation != o.generation {
+                        out.changed += 1;
+                    }
+                }
+                None => out.added += 1,
+            }
+        }
+        out.removed = before.len() - seen;
+        out
+    }
+
+    pub fn any(&self) -> bool {
+        self.added + self.removed + self.changed > 0
+    }
+}
+
+/// List a review's images again (to compare with the listing it was opened with).
+pub async fn list_images(client: Option<&GcsClient>, spec: &ReviewSpec, sets: &[LabelSet], progress: &OpProgress) -> Result<Listed> {
+    let (mut objects, groups, mut warnings) = load_images(client, &spec.images, None, progress).await?;
+    if matches!(spec.images, ImageSource::None) {
+        images_where_labels_are(client, spec, sets, progress, &mut objects, &mut warnings).await?;
+    }
+    Ok(Listed { source: listing_key(spec), listed_at: now_secs(), objects, groups, warnings })
+}
+
+/// No image source: look for the images where the label files are.
+async fn images_where_labels_are(client: Option<&GcsClient>, spec: &ReviewSpec, sets: &[LabelSet], progress: &OpProgress, objects: &mut Vec<Obj>, warnings: &mut Vec<String>) -> Result<()> {
+    let Some(c) = client else { return Ok(()) };
+    for place in image_places(spec, sets) {
+        let request = image_request(&place, &["images", "video"])?;
+        match catalog::scan(c, &request, progress).await {
+            Ok(listing) if !listing.files.is_empty() => {
+                objects.extend(listing.files.iter().map(|f| Obj::from_row(&listing.bucket, f)));
+                warnings.push(format!("No image folder was chosen: the images were looked for under {place}, where the labels are."));
+            }
+            Ok(_) => {}
+            Err(e) if progress.cancel.load(Ordering::Relaxed) => return Err(e),
+            Err(e) => warnings.push(format!("Couldn't list {place}: {e:#}")),
+        }
+    }
+    Ok(())
+}
+
+/// Open a review. `known`: the images as listed before, used instead of listing again when it
+/// is for this image source. Also returns the listing used, to keep with the review.
+pub async fn open_with(client: Option<&GcsClient>, spec: &ReviewSpec, listed: Option<&Listing>, known: Option<Listed>, cache: &Path, progress: &OpProgress) -> Result<(Review, Option<SiteLink>, Listed)> {
+    let key = listing_key(spec);
+    let known = known.filter(|k| k.source == key);
+    let fresh = known.is_none();
+    let (mut objects, groups, mut list_warnings, listed_at) = match known {
+        Some(k) => {
+            progress.stage.store(1, Ordering::Relaxed);
+            (k.objects, k.groups, k.warnings, k.listed_at)
+        }
+        None => {
+            let (o, g, w) = load_images(client, &spec.images, listed, progress).await?;
+            (o, g, w, now_secs())
+        }
+    };
     let mut review = Review::default();
     progress.stage.store(2, Ordering::Relaxed);
     progress.done.store(0, Ordering::Relaxed);
     let mut sets: Vec<LabelSet> = Vec::new();
+    let mut set_warnings = Vec::new();
     for s in &spec.sets {
         if progress.cancel.load(Ordering::Relaxed) {
             bail!("stopped");
         }
         let set = load_set(client, s, &sets, cache, &mut review, progress).await.with_context(|| format!("Couldn't read “{}”", s.name))?;
-        warnings.extend(set.warnings.iter().map(|w| format!("{}: {w}", set.name)));
+        set_warnings.extend(set.warnings.iter().map(|w| format!("{}: {w}", set.name)));
         sets.push(set);
     }
-    // No image source: look for the images where the label files are.
-    if matches!(spec.images, ImageSource::None) {
-        if let Some(c) = client {
-            for place in image_places(spec, &sets) {
-                let request = image_request(&place, &["images", "video"])?;
-                match catalog::scan(c, &request, progress).await {
-                    Ok(listing) if !listing.files.is_empty() => {
-                        objects.extend(listing.files.iter().map(|f| Obj::from_row(&listing.bucket, f)));
-                        warnings.push(format!("No image folder was chosen: the images were looked for under {place}, where the labels are."));
-                    }
-                    Ok(_) => {}
-                    Err(e) if progress.cancel.load(Ordering::Relaxed) => return Err(e),
-                    Err(e) => warnings.push(format!("Couldn't list {place}: {e:#}")),
-                }
-            }
-        }
+    if fresh && matches!(spec.images, ImageSource::None) {
+        images_where_labels_are(client, spec, &sets, progress, &mut objects, &mut list_warnings).await?;
     }
+    let used = Listed { source: key, listed_at, objects: objects.clone(), groups: groups.clone(), warnings: list_warnings.clone() };
+    let mut warnings = list_warnings;
+    warnings.extend(set_warnings);
     progress.stage.store(3, Ordering::Relaxed);
     let (images, report) = tokio::task::block_in_place(|| super::join::join(objects, &groups, &mut sets, &spec.join));
     review.images = images;
@@ -774,12 +874,12 @@ pub async fn open(client: Option<&GcsClient>, spec: &ReviewSpec, listed: Option<
             Err(e) => review.warnings.push(format!("Sites: {e:#}")),
         }
     }
-    Ok((review, link))
+    Ok((review, link, used))
 }
 
 /// Where to look for the images of a review without an image source: the join root, else the
-/// dataset folder of YOLO labels in a bucket (above labels/) and the folder of COCO files that
-/// name images by relative paths (above annotations/).
+/// dataset folder of YOLO labels in a bucket (above labels/) and the folder of COCO and VIAME
+/// files that name images by relative paths (above annotations/).
 fn image_places(spec: &ReviewSpec, sets: &[LabelSet]) -> Vec<String> {
     let root = spec.join.root.trim();
     if root.starts_with("gs://") {
@@ -797,7 +897,7 @@ fn image_places(spec: &ReviewSpec, sets: &[LabelSet]) -> Vec<String> {
                     _ => dir,
                 }
             }
-            Format::Coco | Format::Kwcoco if !set.records.iter().all(|r| r.file_name.starts_with("gs://")) => {
+            Format::Coco | Format::Kwcoco | Format::ViameCsv if !set.records.iter().all(|r| r.file_name.starts_with("gs://")) => {
                 let dir = folder(&path);
                 let name = basename(dir.trim_end_matches('/')).to_ascii_lowercase();
                 if LABEL_FOLDERS.contains(&name.as_str()) {
@@ -895,7 +995,7 @@ pub async fn discover(client: &GcsClient, bucket: &str, prefix: &str) -> Result<
             let head = client.download_range(bucket, &name, None, 0, HEAD - 1).await.unwrap_or_default();
             let s = sniff(&name, &head);
             if s.format != Format::Unknown {
-                out.push(Suggestion { path: uri, format: s.format, detail: s.detail, role: if s.format == Format::CocoResults { Role::Predictions } else { guess_role(&name) }, size, yaml: None });
+                out.push(Suggestion { path: uri, format: s.format, detail: s.detail, role: if s.predictions { Role::Predictions } else { guess_role(&name) }, size, yaml: None });
             }
         }
     }
